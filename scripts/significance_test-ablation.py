@@ -372,8 +372,8 @@ def write_csv_segment(rows: list[dict], output: Path, segment_label: str) -> Non
 def main() -> None:
     p = argparse.ArgumentParser(
         description="ADFNet 显著性检验（配对 t / Wilcoxon / Permutation + FDR BH 校正）")
-    p.add_argument("--output", default="result/significance_test.csv",
-                   help="输出 CSV 路径 (默认 result/significance_test.csv)")
+    p.add_argument("--output", default="result/significance_test_ablation.csv",
+                   help="输出 CSV 路径 (默认 result/significance_test_ablation.csv)")
     p.add_argument("--alpha", type=float, default=0.05,
                    help="显著性水平 (默认 0.05)")
     args = p.parse_args()

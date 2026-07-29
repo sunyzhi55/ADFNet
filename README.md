@@ -96,14 +96,14 @@ pip install mamba-ssm  # 需要 CUDA 环境
 LOSO 交叉验证：
 
 ```bash
-python scripts/run_loso.py --config configs/default.yaml --task-mode easy
-python scripts/run_loso.py --config configs/default.yaml --task-mode hard
+nohup python scripts/run_loso.py --config configs/default.yaml --task-mode easy > result_ADFNet_loso_easy_0724.out &
+nohup python scripts/run_loso.py --config configs/default.yaml --task-mode hard > result_ADFNet_loso_hard_0724.out &
 ```
 
 GroupKFold 交叉验证：
 
 ```bash
-python scripts/run_group_kfold.py --config configs/default.yaml --n-splits 5 --task-mode easy
+nohup python scripts/run_group_kfold.py --config configs/default.yaml --n-splits 5 --task-mode easy > result_ADFNet_group_kfold_easy_0724.out &
 ```
 
 调试单个 fold：
@@ -246,8 +246,8 @@ gaipat:
 **实验 1：FatigueGuard 同源（已实现）**
 
 ```bash
-python scripts/run_loso.py --eval-mode fatigue --task-mode easy
-python scripts/run_group_kfold.py --eval-mode fatigue --task-mode hard
+nohup python scripts/run_loso.py --eval-mode fatigue --task-mode easy > result_ADFNet_loso_easy_0724.out &
+nohup python scripts/run_group_kfold.py --eval-mode fatigue --task-mode hard > result_ADFNet_group_kfold_hard_0724.out &
 ```
 
 **实验 2：FatigueGuard 训练 → GAIPAT 测试**
@@ -585,12 +585,34 @@ CUDA_VISIBLE_DEVICES=0 nohup python scripts/run_loso.py \
   > logs/no_grl_loso_easy.log 2>&1 &
 ```
 
+
+
 ```
-CUDA_VISIBLE_DEVICES=0 nohup python scripts/run_loso.py   --config configs/default.yaml   --task-mode easy   --ablation enable_grl=false   --exp-name ablation_no_grl   --output-dir ./outputs/ablation/no_grl/loso_easy   > no_grl_loso_easy.log & 
+CUDA_VISIBLE_DEVICES=0 nohup python scripts/run_loso.py   --config configs/default.yaml   --task-mode easy   --ablation enable_grl=false   --exp-name ablation_no_grl > result_no_grl_loso_easy.log & 
+
+
+
+CUDA_VISIBLE_DEVICES=0 nohup python scripts/run_loso.py   --config configs/default.yaml   --task-mode hard   --ablation enable_grl=false   --exp-name ablation_no_grl > result_no_grl_loso_hard_0724.log & 
 
 nohup python scripts/run_loso.py   --config configs/default.yaml   --task-mode easy   --ablation enable_gamma=false   --exp-name ablation_no_gamma   --output-dir ./outputs/ablation/no_gamma/loso_easy   > no_gamma_loso_easy.log & 
 
 CUDA_VISIBLE_DEVICES=3 nohup python scripts/run_loso.py   --config configs/default.yaml   --task-mode easy   --ablation enable_gamma=false   --exp-name ablation_no_gamma   --output-dir ./outputs/ablation/no_gamma/loso_easy  > no_gamma_loso_easy.log &
+```
+
+
+```
+# 训练 w/o GRL reversal 消融
+CUDA_VISIBLE_DEVICES=1 nohup python scripts/run_loso.py --ablation enable_grl_reversal=false --exp-name ablation_no_grl_reversal --task-mode easy > result_no_grl_reversal_loso_easy_0726.out &
+
+# 或用预设
+python scripts/run_ablation.py --preset no_grl_reversal
+
+# 训练完成后，运行探针分析
+python scripts/probe_identity_tsne.py \
+    --checkpoints full=outputs/full/fold0/best.pt \
+                  no_grl_reversal=outputs/ablation_no_grl_reversal/fold0/best.pt \
+                  no_idah=outputs/ablation_no_grl/fold0/best.pt \
+    --task-mode hard
 ```
 
 ## 数据划分：验证集与测试集
@@ -705,3 +727,5 @@ pytest tests/test_ablation.py -v   # 仅运行消融测试
 pip install -r requirements.txt
 pip install mamba-ssm
 ```
+
+

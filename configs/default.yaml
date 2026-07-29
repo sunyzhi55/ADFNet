@@ -96,7 +96,8 @@ evaluation:
 # ──────────────────────────────────────────────────────
 ablation:
   enable_gamma: true         # Gamma 分布对齐流（DistributionBranch + GammaReference）
-  enable_grl: true           # GRL 梯度反转 + 身份对抗判别器
+  enable_grl: true           # GRL 梯度反转 + 身份对抗判别器（IDAH 整体开关）
+  enable_grl_reversal: true  # 仅控制梯度反转；false 时保留判别器但 λ=0（协作辅助分类器）
   enable_diff: true          # 一阶差分通道（ADF channel 1）
   enable_sliding_mean: true  # 滑动均值通道（ADF channel 2）
   enable_soft_dtw: true      # Soft-DTW 分布距离（分布特征 3→2）

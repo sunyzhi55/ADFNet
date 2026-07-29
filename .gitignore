@@ -15,3 +15,7 @@ ablation_on_params_w_s.pdf
 *.png
 bar.py
 radar.py
+outputs
+paper
+linear_probe
+scripts/linear_probe_identity.py

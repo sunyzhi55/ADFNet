@@ -18,6 +18,7 @@ def _parse_ablation(ablation: dict | None) -> dict:
     defaults = {
         "enable_gamma": True,
         "enable_grl": True,
+        "enable_grl_reversal": True,  # False 时保留判别器但禁用梯度反转（λ 强制为 0）
         "enable_diff": True,
         "enable_sliding_mean": True,
         "enable_soft_dtw": True,

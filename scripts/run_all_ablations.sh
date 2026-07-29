@@ -135,6 +135,7 @@ declare -A PRESET_ARGS=(
     [full]=""
     [no_gamma]="enable_gamma=false"
     [no_grl]="enable_grl=false"
+    [no_grl_reversal]="enable_grl_reversal=false"
     [no_diff]="enable_diff=false"
     [no_sliding_mean]="enable_sliding_mean=false"
     [no_soft_dtw]="enable_soft_dtw=false"

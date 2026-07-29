@@ -350,10 +350,14 @@ def train_fold(
         cfg["model"]["n_subjects"] = 1  # 占位，模型不会创建判别器
 
     grl = grl_cfg(cfg)
-    # 消融：GRL 禁用时强制 λ=0 且 loss_weight=0
+    # 消融：GRL 整体禁用时强制 λ=0 且 loss_weight=0
     if not abl["enable_grl"]:
         grl["enabled"] = False
         grl["loss_weight"] = 0.0
+    # 消融：仅禁用梯度反转（保留判别器作为协作辅助分类器，λ 强制为 0）
+    elif not abl.get("enable_grl_reversal", True):
+        grl["enabled"] = False  # 使 lambda 调度跳过，始终为 0
+        # loss_weight 保持不变：判别器仍参与训练，但梯度不反转
 
     n_subjects = len(subject_mapping) if subject_mapping else 1
     model = make_model(cfg, n_subjects=n_subjects).to(device)

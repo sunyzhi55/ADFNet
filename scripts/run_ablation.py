@@ -101,6 +101,7 @@ PRESETS: dict[str, dict | None] = {
     # ── 单独消融（每次只去掉一个组件）──
     "no_gamma":        {"enable_gamma": False},
     "no_grl":          {"enable_grl": False},
+    "no_grl_reversal": {"enable_grl_reversal": False},  # 保留判别器，仅禁用梯度反转
     "no_diff":         {"enable_diff": False},
     "no_sliding_mean": {"enable_sliding_mean": False},
     "no_soft_dtw":     {"enable_soft_dtw": False},
@@ -131,6 +132,8 @@ def ablation_label(overrides: dict) -> str:
         if key in overrides and not overrides[key]:
             short = key.replace("enable_", "")
             parts.append(f"no_{short}")
+    if "enable_grl_reversal" in overrides and not overrides["enable_grl_reversal"]:
+        parts.append("no_grl_reversal")
     if "enable_group_prior" in overrides and not overrides["enable_group_prior"]:
         parts.append("no_group_prior")
     enc = overrides.get("temporal_encoder")
