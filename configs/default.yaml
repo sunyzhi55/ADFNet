@@ -2,7 +2,7 @@ exp_name: "ADFNet_Exp"
 seed: 42
 
 data:
-  root: "/data3/wangchangmiao/shenxy/Code/gaze/FatigueGuardData/Datapreprocess_l2cs/Data0620_tf_calibrate"
+  root: "/path/to/FatigueGuardData"
   task_mode: "easy"
   window_size: 256
   stride: 64
@@ -12,7 +12,7 @@ data:
   per_sample_norm: true  # per-sample Min-Max normalization on raw drift → [0,1]
 
 gaipat:
-  root: "/data3/wangchangmiao/shenxy/Code/gaze/GAIPAT_Data_20260719"
+  root: "/path/to/GAIPATData"
   window_size: 256
   local_mean_size: 16
   per_sample_norm: true  # GAIPAT deviation_cm → [0,1]，跨数据集必须启用
@@ -54,7 +54,7 @@ grl:
   schedule_slope: 10.0 # sigmoid 斜率，越小越平缓
 
 training:
-  epochs: 1000
+  epochs: 200
   batch_size: 128
   optimizer_name: "AdamW"
   lr: 1.0e-3

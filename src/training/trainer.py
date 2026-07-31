@@ -13,7 +13,7 @@ from data.dataset import ADFWindowDataset, collect_alert_distances, collect_subj
 from data.gaipat_dataset import GaipatWindowDataset, collect_gaipat_alert_distances, collect_gaipat_subject_prior_distances
 from models.adfnet import ADFNet
 from models.distribution import GammaReference, ReferenceDistribution
-from training.losses import ADFNetLoss, grl_lambda_schedule
+from training.losses import ADFNetLoss, get_grl_lambda, grl_lambda_schedule
 from training.metrics import binary_metrics
 
 
@@ -304,6 +304,8 @@ def train_fold(
     train_dataset,
     val_dataset,
     fold_name: str = "default",
+    lambda_schedule: str = "sigmoid",
+    include_val_subjects: bool = False,
 ) -> dict[str, float]:
     output_dir = Path(cfg["training"]["output_dir"]) / fold_name
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -341,7 +343,15 @@ def train_fold(
     # ── GRL 对抗目标映射（仅当 GRL 启用时构建） ──
     subject_mapping: dict[str, int] | None = None
     if abl["enable_grl"]:
-        subject_mapping = build_subject_mapping(train_dataset)
+        if include_val_subjects:
+            # 包含 val 被试：使 val_subject_acc 可计算（判别器输出维度覆盖所有被试）
+            all_subjects = sorted(
+                {s.subject_id for s in train_dataset.samples}
+                | {s.subject_id for s in val_dataset.samples}
+            )
+            subject_mapping = {sid: idx for idx, sid in enumerate(all_subjects)}
+        else:
+            subject_mapping = build_subject_mapping(train_dataset)
         train_dataset.attach_subject_labels(subject_mapping)
         val_dataset.attach_subject_labels(subject_mapping)
         cfg["model"]["n_subjects"] = len(subject_mapping)
@@ -392,7 +402,8 @@ def train_fold(
     best_epoch = BestEpochTracker(**result_selection_from_config(cfg))
     for epoch in range(cfg["training"]["epochs"]):
         if grl["enabled"]:
-            lambd = grl_lambda_schedule(
+            lambd = get_grl_lambda(
+                lambda_schedule,
                 epoch,
                 cfg["training"]["epochs"],
                 max_lambda=grl["max_lambda"],

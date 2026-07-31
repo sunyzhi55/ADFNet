@@ -68,3 +68,86 @@ def grl_lambda_schedule(
     progress = min(max(progress, 0.0), 1.0)
     base = 2.0 / (1.0 + math.exp(-slope * progress)) - 1.0  # 0 -> 1
     return float(max_lambda) * base
+
+
+# ──────────────────────────────────────────────────────────────
+# λ 调度变体（用于附录 λ 敏感性分析）
+# ──────────────────────────────────────────────────────────────
+
+def grl_lambda_constant(
+    epoch: int,
+    total_epochs: int,
+    max_lambda: float = 1.0,
+    **kwargs,
+) -> float:
+    """全程恒定 λ，不做任何调度。"""
+    return float(max_lambda)
+
+
+def grl_lambda_linear(
+    epoch: int,
+    total_epochs: int,
+    max_lambda: float = 1.0,
+    warmup_epochs: int = 0,
+    **kwargs,
+) -> float:
+    """线性升温：warmup 后从 0 线性增长到 max_lambda。"""
+    if max_lambda <= 0.0:
+        return 0.0
+    if epoch < warmup_epochs:
+        return 0.0
+    eff_total = max(total_epochs - warmup_epochs, 1)
+    progress = (epoch - warmup_epochs) / float(eff_total - 1) if eff_total > 1 else 1.0
+    progress = min(max(progress, 0.0), 1.0)
+    return float(max_lambda) * progress
+
+
+def grl_lambda_step(
+    epoch: int,
+    total_epochs: int,
+    max_lambda: float = 1.0,
+    **kwargs,
+) -> float:
+    """三段阶梯：前 1/3 → 0，中 1/3 → 0.5×max，后 1/3 → max。"""
+    if max_lambda <= 0.0:
+        return 0.0
+    progress = epoch / max(total_epochs - 1, 1)
+    if progress < 1.0 / 3.0:
+        return 0.0
+    elif progress < 2.0 / 3.0:
+        return float(max_lambda) * 0.5
+    else:
+        return float(max_lambda)
+
+
+#: 调度名称 → 函数映射
+LAMBDA_SCHEDULES: dict[str, callable] = {
+    "sigmoid": grl_lambda_schedule,
+    "constant": grl_lambda_constant,
+    "linear": grl_lambda_linear,
+    "step": grl_lambda_step,
+}
+
+
+def get_grl_lambda(
+    schedule_name: str,
+    epoch: int,
+    total_epochs: int,
+    max_lambda: float = 1.0,
+    warmup_epochs: int = 0,
+    slope: float = 10.0,
+) -> float:
+    """统一调度入口：按名称选择 λ 调度策略。"""
+    fn = LAMBDA_SCHEDULES.get(schedule_name)
+    if fn is None:
+        raise ValueError(
+            f"Unknown lambda schedule '{schedule_name}'. "
+            f"Available: {list(LAMBDA_SCHEDULES.keys())}"
+        )
+    return fn(
+        epoch=epoch,
+        total_epochs=total_epochs,
+        max_lambda=max_lambda,
+        warmup_epochs=warmup_epochs,
+        slope=slope,
+    )

@@ -100,6 +100,7 @@ from calflops import calculate_flops
 flops, macs, params = calculate_flops(
     model=model,
     args=[adf, dist_stats],
+    output_precision=3,
     output_as_string=True,
     print_results=False,
 )

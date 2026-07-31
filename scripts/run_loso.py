@@ -1,3 +1,72 @@
+
+"""
+================================================================================
+ADFNet GRL λ 取值讨论分析 —— 服务器一键挂载指南
+================================================================================
+2026.07.30
+
+本文件支持三个新增 CLI 参数（用于 λ 敏感性分析，结果放论文附录）：
+    --lambda-schedule {sigmoid,constant,linear,step}   λ 调度策略
+    --grl-max-lambda <float>                           覆盖 config 的 grl.max_lambda
+    --include-val-subjects                             启用 val_subject_acc 计算
+
+三组实验：
+    1. fixed       固定 λ 扫描（constant 调度）  λ ∈ {0,0.01,0.05,0.1,0.3,0.5,1,2,5}
+    2. schedule    调度策略对比（max_lambda=1.0） {constant,linear,sigmoid,step}
+    3. max_lambda  sigmoid 上限搜索             max_lambda ∈ {0.1,0.3,0.5,1,2,5}
+
+--------------------------------------------------------------------------------
+方式一：一键批量挂载（推荐，多 GPU 并行）
+--------------------------------------------------------------------------------
+先用 generate_lambda_jobs.py 生成批量 nohup 脚本，再 bash 执行。
+每条实验是独立进程 + 独立 GPU + 独立输出目录，互不阻塞。
+
+# ── 1. 固定 λ 扫描（18 jobs = 9 λ × easy/hard）──────────────────────
+python scripts/generate_lambda_jobs.py --mode fixed --gpus 0,1,2,3
+nohup bash outputs/lambda_analysis/run_lambda_jobs_fixed.sh > launch_fixed.log 2>&1 &
+
+# ── 2. 调度策略对比（8 jobs = 4 schedule × easy/hard）────────────────
+python scripts/generate_lambda_jobs.py --mode schedule --gpus 0,1,2,3
+nohup bash outputs/lambda_analysis/run_lambda_jobs_schedule.sh > launch_schedule.log 2>&1 &
+
+# ── 3. max_lambda 上限搜索（12 jobs = 6 max_lambda × easy/hard）──────
+python scripts/generate_lambda_jobs.py --mode max_lambda --gpus 0,1,2,3
+nohup bash outputs/lambda_analysis/run_lambda_jobs_max_lambda.sh > launch_maxlambda.log 2>&1 &
+
+# ── 三组全跑（38 jobs，自动轮询分配到各卡）──────────────────────────
+python scripts/generate_lambda_jobs.py --mode all --gpus 0,1,2,3,4,5,6,7
+nohup bash outputs/lambda_analysis/run_lambda_jobs_all.sh > launch_all.log 2>&1 &
+
+# 自定义参数示例：
+python scripts/generate_lambda_jobs.py --mode fixed --lambdas 0 0.1 0.5 1.0 3.0 \
+    --task-mode easy --gpus 0,1
+python scripts/generate_lambda_jobs.py --mode max_lambda --max-lambdas 0.1 1.0 5.0 10.0 \
+    --gpus 4,5,6,7
+
+--------------------------------------------------------------------------------
+方式二：单条手动挂载（调试 / 补跑单个配置）
+--------------------------------------------------------------------------------
+CUDA_VISIBLE_DEVICES=2 nohup python scripts/run_loso.py \
+    --task-mode easy --lambda-schedule constant --grl-max-lambda 0.1 \
+    --include-val-subjects --exp-name fixed_lambda_0.1_easy \
+    --output-dir ./outputs/lambda_analysis/fixed/fixed_lambda_0.1_easy \
+    > result_fixed_lambda_0.1_easy.log 2>&1 &
+
+CUDA_VISIBLE_DEVICES=3 nohup python scripts/run_loso.py \
+    --task-mode hard --lambda-schedule sigmoid --grl-max-lambda 3.0 \
+    --include-val-subjects --exp-name maxlambda_3_hard \
+    --output-dir ./outputs/lambda_analysis/max_lambda/maxlambda_3_hard \
+    > result_maxlambda_3_hard.log 2>&1 &
+
+--------------------------------------------------------------------------------
+监控命令
+--------------------------------------------------------------------------------
+nvidia-smi                                              # 查看 GPU 占用
+tail -f outputs/lambda_analysis/fixed/*.log             # 跟踪某组日志
+ps aux | grep run_loso.py | grep -v grep                # 查看在跑进程
+ls outputs/lambda_analysis/*/*/loso_*/final_metrics.csv # 查看已完成结果
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -59,6 +128,15 @@ def parse_args() -> argparse.Namespace:
                         help="Ablation overrides (key=value)")
     parser.add_argument("--exp-name", default=None)
     parser.add_argument("--output-dir", default=None)
+    # ── GRL λ 分析 ──
+    parser.add_argument("--lambda-schedule", default="sigmoid",
+                        choices=["sigmoid", "constant", "linear", "step"],
+                        help="λ schedule type (default: use config grl section)")
+    parser.add_argument("--grl-max-lambda", type=float, default=None,
+                        help="Override grl.max_lambda in config")
+    parser.add_argument("--include-val-subjects", action="store_true",
+                        help="Include val subjects in discriminator class space "
+                             "(enables val_subject_acc computation)")
     # ── 跨数据集实验 ──
     parser.add_argument("--eval-mode", choices=EVAL_MODES, default=EVAL_FATIGUE,
                         help="fatigue: FG→FG | fatigue_to_gaipat: FG→GAIPAT | "
@@ -126,6 +204,12 @@ def main() -> None:
         abl.update(_parse_ablation_arg(args.ablation))
         cfg["ablation"] = abl
 
+    # GRL λ CLI 覆盖
+    if args.grl_max_lambda is not None:
+        cfg.setdefault("grl", {})["max_lambda"] = args.grl_max_lambda
+    lambda_schedule = args.lambda_schedule or "sigmoid"
+    include_val_subjects = args.include_val_subjects
+
     gaipat_dir = args.gaipat_dir or cfg.get("gaipat", {}).get("root", "")
 
     # ── 确定数据源 ──
@@ -176,6 +260,8 @@ def main() -> None:
             "n_folds": len(folds),
             "max_folds": args.max_folds,
             "val_subjects_per_fold": [list(f.val_subjects) for f in folds],
+            "lambda_schedule": lambda_schedule,
+            "include_val_subjects": include_val_subjects,
         },
     )
     logger.info("Hyperparameters saved to %s", Path(cfg["training"]["output_dir"]) / "hparams.json")
@@ -203,7 +289,9 @@ def main() -> None:
                 logger.warning("%s has empty samples, skipped", fold.name)
                 continue
 
-            metrics = train_fold(cfg, train_dataset, val_dataset, fold_output_name)
+            metrics = train_fold(cfg, train_dataset, val_dataset, fold_output_name,
+                                 lambda_schedule=lambda_schedule,
+                                 include_val_subjects=include_val_subjects)
             rows.append({"fold": fold.name, "val_subjects": ",".join(fold.val_subjects),
                          "task_mode": task_mode, **metrics})
         else:
