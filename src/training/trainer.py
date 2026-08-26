@@ -155,6 +155,8 @@ def build_gamma_reference(
     use_group_prior: bool = True,
     val_dataset=None,
     group_prior_fraction: float = 0.1,
+    enable_mean_log_likelihood: bool = True,
+    enable_wasserstein: bool = True,
 ) -> ReferenceDistribution:
     """构建参考分布。
 
@@ -191,6 +193,8 @@ def build_gamma_reference(
         soft_dtw_reference_samples=cfg["distribution"].get("soft_dtw_reference_samples", 64),
         seed=seed,
         enable_soft_dtw=enable_soft_dtw,
+        enable_mean_log_likelihood=enable_mean_log_likelihood,
+        enable_wasserstein=enable_wasserstein,
     )
 
 
@@ -313,12 +317,17 @@ def train_fold(
 
     abl = get_ablation(cfg)
 
-    # ── Gamma 分布参考（仅当分布分支启用时构建） ──
+    # ── Gamma 分布参考（仅当分布分支启用且至少一个分布特征开启时构建） ──
     gamma_reference: GammaReference | None = None
     dist_stats_mean: np.ndarray | None = None
     dist_stats_std: np.ndarray | None = None
 
-    if abl["enable_gamma"]:
+    n_dist_feats = (
+        int(abl.get("enable_mean_log_likelihood", True))
+        + int(abl.get("enable_wasserstein", True))
+        + int(abl.get("enable_soft_dtw", True))
+    )
+    if abl["enable_gamma"] and n_dist_feats > 0:
         use_group_prior = abl.get("enable_group_prior", True)
         group_prior_fraction = abl.get("group_prior_fraction", 0.1)
         gamma_reference = build_gamma_reference(
@@ -328,6 +337,8 @@ def train_fold(
             use_group_prior=use_group_prior,
             val_dataset=val_dataset if not use_group_prior else None,
             group_prior_fraction=group_prior_fraction,
+            enable_mean_log_likelihood=abl.get("enable_mean_log_likelihood", True),
+            enable_wasserstein=abl.get("enable_wasserstein", True),
         )
         dist_stats_mean, dist_stats_std = train_dataset.attach_distribution_stats(
             gamma_reference,
@@ -501,9 +512,14 @@ def evaluate_checkpoint(
 
     abl = get_ablation(saved_cfg)
 
-    # 重建分布参考（仅当分布分支启用时）
+    # 重建分布参考（仅当分布分支启用且至少一个分布特征开启时）
     gamma_reference: ReferenceDistribution | None = None
-    if abl["enable_gamma"]:
+    n_dist_feats = (
+        int(abl.get("enable_mean_log_likelihood", True))
+        + int(abl.get("enable_wasserstein", True))
+        + int(abl.get("enable_soft_dtw", True))
+    )
+    if abl["enable_gamma"] and n_dist_feats > 0:
         gamma_state = checkpoint["gamma_reference"]
         gamma_reference = ReferenceDistribution.from_checkpoint(gamma_state, cfg)
         normalizer = checkpoint.get("dist_stats_normalizer", {})

@@ -13,6 +13,16 @@
     enable_soft_dtw     - Soft-DTW 距离（分布特征 3->2）
     enable_mamba        - Mamba-MLA 时序编码器
 
+分布特征消融（验证三特征缺一不可，2^3 - 1 = 7 种组合）::
+
+    enable_mean_log_likelihood - 平均对数似然（参考分布下窗口概率密度）
+    enable_wasserstein         - Wasserstein 距离（窗口与参考分布偏移）
+    enable_soft_dtw            - Soft-DTW 距离（可微时序对齐）
+
+    单独移除:  no_mll / no_wasserstein / no_soft_dtw
+    两两移除:  no_mll_wasserstein / no_mll_softdtw / no_wasserstein_softdtw
+    全部移除:  no_dist_feats（等价于 enable_gamma=False）
+
 独立消融（不参与组合遍历）::
 
     enable_group_prior  - 群体先验（使用其他被试 alert 数据拟合参考分布）
@@ -34,7 +44,19 @@
     python scripts/run_ablation.py --preset full
 
     # 单个消融：去掉 GRL
-    python scripts/run_ablation.py --preset no_grl
+    nohup python scripts/run_ablation.py --preset no_grl --cv loso --task-mode easy > result_no_grl_loso_easy.log & 
+
+    # 分布特征消融：去掉平均对数似然
+    nohup python scripts/run_ablation.py --preset no_mll --cv loso --task-mode easy > result_no_mll_loso_easy.log &
+
+    # 分布特征消融：去掉 Wasserstein 距离
+    nohup python scripts/run_ablation.py --preset no_wasserstein --cv loso --task-mode easy > result_no_wasserstein_loso_easy.log &
+
+    # 分布特征消融：仅保留 Soft-DTW（去掉 MLL + Wasserstein）
+    nohup python scripts/run_ablation.py --preset no_mll_wasserstein --cv loso --task-mode easy > result_no_mll_wasserstein_loso_easy.log &
+
+    # 分布特征消融：去掉全部三个分布特征
+    nohup python scripts/run_ablation.py --preset no_dist_feats --cv loso --task-mode easy > result_no_dist_feats_loso_easy.log &
 
     # w/o Group Prior：LOSO 下仅用当前被试前 10% 数据拟合参考分布
     python scripts/run_ablation.py --preset no_group_prior --cv loso
@@ -105,8 +127,15 @@ PRESETS: dict[str, dict | None] = {
     "no_diff":         {"enable_diff": False},
     "no_sliding_mean": {"enable_sliding_mean": False},
     "no_soft_dtw":     {"enable_soft_dtw": False},
+    "no_mll":          {"enable_mean_log_likelihood": False},  # 去掉平均对数似然
+    "no_wasserstein":  {"enable_wasserstein": False},          # 去掉 Wasserstein 距离
     "no_mamba":        {"enable_mamba": False},
     "no_group_prior":  {"enable_group_prior": False},
+    # ── 分布特征组合消融（验证三特征缺一不可）──
+    "no_mll_wasserstein":      {"enable_mean_log_likelihood": False, "enable_wasserstein": False},
+    "no_mll_softdtw":          {"enable_mean_log_likelihood": False, "enable_soft_dtw": False},
+    "no_wasserstein_softdtw":  {"enable_wasserstein": False, "enable_soft_dtw": False},
+    "no_dist_feats":           {"enable_mean_log_likelihood": False, "enable_wasserstein": False, "enable_soft_dtw": False},
     # ── 特殊 ──
     "all_combinations": None,
     "lstm":            {"temporal_encoder": "lstm"},
@@ -132,6 +161,11 @@ def ablation_label(overrides: dict) -> str:
         if key in overrides and not overrides[key]:
             short = key.replace("enable_", "")
             parts.append(f"no_{short}")
+    # 分布特征单独消融的简短标签
+    if "enable_mean_log_likelihood" in overrides and not overrides["enable_mean_log_likelihood"]:
+        parts.append("no_mll")
+    if "enable_wasserstein" in overrides and not overrides["enable_wasserstein"]:
+        parts.append("no_wasserstein")
     if "enable_grl_reversal" in overrides and not overrides["enable_grl_reversal"]:
         parts.append("no_grl_reversal")
     if "enable_group_prior" in overrides and not overrides["enable_group_prior"]:
@@ -308,9 +342,9 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--preset", default="full", choices=list(PRESETS.keys()),
                    help="Ablation preset (default: full)")
-    p.add_argument("--cv", default="both", choices=["kfold", "loso", "both"],
+    p.add_argument("--cv", default="loso", choices=["kfold", "loso", "both"],
                    help="Cross-validation: kfold, loso, both (default: both)")
-    p.add_argument("--task-mode", nargs="+", default=["easy", "hard"],
+    p.add_argument("--task-mode", nargs="+", default="easy",
                    choices=["easy", "hard"],
                    help="Task difficulty (default: easy hard)")
     p.add_argument("--config", default="configs/default.yaml")

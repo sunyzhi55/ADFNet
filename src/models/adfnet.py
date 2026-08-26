@@ -22,6 +22,8 @@ def _parse_ablation(ablation: dict | None) -> dict:
         "enable_diff": True,
         "enable_sliding_mean": True,
         "enable_soft_dtw": True,
+        "enable_mean_log_likelihood": True,  # 分布特征：平均对数似然
+        "enable_wasserstein": True,          # 分布特征：Wasserstein 距离
         "enable_mamba": True,
         "enable_group_prior": True,       # 使用训练集（其他被试）alert 数据拟合参考分布
         "group_prior_fraction": 0.1,      # w/o Group Prior 时，当前被试前 N% 时长用于拟合
@@ -52,10 +54,15 @@ class ADFNet(nn.Module):
         self.ablation = abl
 
         # ── 分布分支（Gamma 分布对齐流） ──
-        if abl["enable_gamma"]:
-            actual_dist_feat_dim = dist_feat_dim if abl["enable_soft_dtw"] else max(dist_feat_dim - 1, 1)
+        # 动态计算实际分布特征维度：三个特征各自可独立消融
+        n_dist_feats = (
+            int(abl["enable_mean_log_likelihood"])
+            + int(abl["enable_wasserstein"])
+            + int(abl["enable_soft_dtw"])
+        )
+        if abl["enable_gamma"] and n_dist_feats > 0:
             self.distribution_branch = DistributionBranch(
-                input_dim=actual_dist_feat_dim,
+                input_dim=n_dist_feats,
                 hidden_dim=dist_hidden_dim,
                 out_dim=dist_out_dim,
                 dropout=dropout,

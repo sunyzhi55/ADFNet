@@ -11,8 +11,9 @@
 #
 # 模式:
 #   all              全部 64 种组合 + LSTM/Transformer/Gaussian/KDE/LogNormal/Weibull/Rayleigh 替换 (默认)
-#   single <preset>  单个预设 (full/no_gamma/no_grl/no_group_prior/...)
+#   single <preset>  单个预设 (full/no_gamma/no_grl/no_group_prior/no_mll/no_wasserstein/...)
 #   combinations     仅 64 种组合
+#   dist_feats       分布特征消融 (full + 3单独 + 3两两 + 1全部 = 8 种配置)
 #   lstm             LSTM 替换 × 5 个其他开关的 32 种组合
 #   transformer      Transformer 替换 × 5 个其他开关的 32 种组合
 #   gaussian         Gaussian 替换 × 5 个其他开关的 32 种组合
@@ -74,7 +75,7 @@ SINGLE_PRESET=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        all|combinations|lstm|transformer|gaussian|kde|lognormal|weibull|rayleigh|status)
+        all|combinations|dist_feats|lstm|transformer|gaussian|kde|lognormal|weibull|rayleigh|status)
             MODE="$1"; shift ;;
         single)
             MODE="single"
@@ -139,6 +140,12 @@ declare -A PRESET_ARGS=(
     [no_diff]="enable_diff=false"
     [no_sliding_mean]="enable_sliding_mean=false"
     [no_soft_dtw]="enable_soft_dtw=false"
+    [no_mll]="enable_mean_log_likelihood=false"
+    [no_wasserstein]="enable_wasserstein=false"
+    [no_mll_wasserstein]="enable_mean_log_likelihood=false enable_wasserstein=false"
+    [no_mll_softdtw]="enable_mean_log_likelihood=false enable_soft_dtw=false"
+    [no_wasserstein_softdtw]="enable_wasserstein=false enable_soft_dtw=false"
+    [no_dist_feats]="enable_mean_log_likelihood=false enable_wasserstein=false enable_soft_dtw=false"
     [no_mamba]="enable_mamba=false"
     [no_group_prior]="enable_group_prior=false"
     [gaussian]="reference_distribution=gaussian"
@@ -409,6 +416,17 @@ case "$MODE" in
         while IFS= read -r line; do
             JOB_ENTRIES+=("$line")
         done < <(generate_combinations)
+        ;;
+    dist_feats)
+        # 分布特征消融: full + 3 单独 + 3 两两 + 1 全部 = 8 种配置
+        JOB_ENTRIES+=("|full")
+        JOB_ENTRIES+=("enable_mean_log_likelihood=false|no_mll")
+        JOB_ENTRIES+=("enable_wasserstein=false|no_wasserstein")
+        JOB_ENTRIES+=("enable_soft_dtw=false|no_soft_dtw")
+        JOB_ENTRIES+=("enable_mean_log_likelihood=false enable_wasserstein=false|no_mll_wasserstein")
+        JOB_ENTRIES+=("enable_mean_log_likelihood=false enable_soft_dtw=false|no_mll_softdtw")
+        JOB_ENTRIES+=("enable_wasserstein=false enable_soft_dtw=false|no_wasserstein_softdtw")
+        JOB_ENTRIES+=("enable_mean_log_likelihood=false enable_wasserstein=false enable_soft_dtw=false|no_dist_feats")
         ;;
     single)
         if [[ -z "$SINGLE_PRESET" ]]; then

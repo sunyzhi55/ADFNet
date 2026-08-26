@@ -27,6 +27,8 @@ class ReferenceDistribution:
         soft_dtw_gamma: float = 1.0,
         soft_dtw_reference_samples: int | None = 64,
         enable_soft_dtw: bool = True,
+        enable_mean_log_likelihood: bool = True,
+        enable_wasserstein: bool = True,
     ) -> None:
         if dist_type not in ("gamma", "gaussian", "lognormal", "weibull", "rayleigh", "kde"):
             raise ValueError(
@@ -42,6 +44,8 @@ class ReferenceDistribution:
         self.soft_dtw_gamma = soft_dtw_gamma
         self.soft_dtw_reference_samples = soft_dtw_reference_samples
         self.enable_soft_dtw = enable_soft_dtw
+        self.enable_mean_log_likelihood = enable_mean_log_likelihood
+        self.enable_wasserstein = enable_wasserstein
         self.soft_dtw_samples = self._make_soft_dtw_samples(self.reference_samples)
 
     # ── 工厂方法 ────────────────────────────────────────────
@@ -57,6 +61,8 @@ class ReferenceDistribution:
         soft_dtw_reference_samples: int | None = 64,
         seed: int = 42,
         enable_soft_dtw: bool = True,
+        enable_mean_log_likelihood: bool = True,
+        enable_wasserstein: bool = True,
     ) -> "ReferenceDistribution":
         clean = np.asarray(distances, dtype=np.float64)
         clean = clean[np.isfinite(clean)]
@@ -127,13 +133,19 @@ class ReferenceDistribution:
             soft_dtw_gamma=soft_dtw_gamma,
             soft_dtw_reference_samples=soft_dtw_reference_samples,
             enable_soft_dtw=enable_soft_dtw,
+            enable_mean_log_likelihood=enable_mean_log_likelihood,
+            enable_wasserstein=enable_wasserstein,
         )
 
     # ── 属性 ────────────────────────────────────────────────
 
     @property
     def feat_dim(self) -> int:
-        return 3 if self.enable_soft_dtw else 2
+        return (
+            int(self.enable_mean_log_likelihood)
+            + int(self.enable_wasserstein)
+            + int(self.enable_soft_dtw)
+        )
 
     # ── 向后兼容属性（旧代码访问 .shape/.loc/.scale） ──────
 
@@ -200,19 +212,22 @@ class ReferenceDistribution:
         clean = np.asarray(window, dtype=np.float64)
         clean = clean[np.isfinite(clean)]
         if clean.size == 0:
-            return [0.0, 0.0, 0.0] if self.enable_soft_dtw else [0.0, 0.0]
+            return [0.0] * self.feat_dim
         clean = np.clip(clean, self.eps, None)
 
+        values: list[float] = []
+
         # 1) 平均对数似然
-        log_prob = self._log_pdf(clean)
-        log_prob = np.nan_to_num(log_prob, nan=-1.0e6, posinf=1.0e6, neginf=-1.0e6)
-        mean_log_likelihood = float(np.mean(log_prob))
+        if self.enable_mean_log_likelihood:
+            log_prob = self._log_pdf(clean)
+            log_prob = np.nan_to_num(log_prob, nan=-1.0e6, posinf=1.0e6, neginf=-1.0e6)
+            values.append(float(np.mean(log_prob)))
 
         # 2) Wasserstein 距离
-        wasserstein = float(wasserstein_distance(clean, self.reference_samples))
+        if self.enable_wasserstein:
+            values.append(float(wasserstein_distance(clean, self.reference_samples)))
 
         # 3) Soft-DTW 距离
-        values: list[float] = [mean_log_likelihood, wasserstein]
         if self.enable_soft_dtw:
             soft_dtw = soft_dtw_distance(
                 clean, self.soft_dtw_samples, gamma=self.soft_dtw_gamma,
@@ -244,6 +259,8 @@ class ReferenceDistribution:
             "params": self.params,
             "reference_samples": self.reference_samples,
             "enable_soft_dtw": self.enable_soft_dtw,
+            "enable_mean_log_likelihood": self.enable_mean_log_likelihood,
+            "enable_wasserstein": self.enable_wasserstein,
         }
         if self.data_points is not None:
             state["data_points"] = self.data_points
@@ -269,6 +286,8 @@ class ReferenceDistribution:
             soft_dtw_gamma=cfg["distribution"]["soft_dtw_gamma"],
             soft_dtw_reference_samples=cfg["distribution"].get("soft_dtw_reference_samples", 64),
             enable_soft_dtw=state.get("enable_soft_dtw", True),
+            enable_mean_log_likelihood=state.get("enable_mean_log_likelihood", True),
+            enable_wasserstein=state.get("enable_wasserstein", True),
         )
 
 
