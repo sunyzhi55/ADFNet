@@ -165,6 +165,36 @@ PERM_EXACT_MAX_N = 20          # n <= 此值时精确枚举 (2^n)
 PERM_MONTE_CARLO_N = 100_000   # n > 此值时 Monte-Carlo 迭代次数
 PERM_SEED = 42                 # Monte-Carlo 可复现种子
 
+# ── Wilcoxon 单边检验方向 ──
+# 'greater' 表示 H1: ADFNet(完整模型) - baseline(消融变体) > 0
+# 若改为 'less' 则检验反向假设，语义随之翻转。
+ONE_SIDED_ALTERNATIVE = "greater"
+
+
+def _wilcoxon_pair(a: np.ndarray, b: np.ndarray) -> dict[str, float]:
+    """配对 Wilcoxon 符号秩检验，同时返回双边与单边 p 值。
+
+    W+ / W- 由差值秩和显式算出（零差值按 scipy 默认 zero_method='wilcox' 剔除），
+    因此与 p 值同源、可核对方向；scipy 在 alternative='two-sided' 下返回的
+    statistic 是 min(W+, W-)，不含符号信息，不能直接用于效应量。
+    """
+    d = a - b
+    nz = d[np.abs(d) >= 1e-15]
+    if nz.size == 0:                       # 所有差值为 0 时 scipy 会报错
+        return {"w_plus": 0.0, "w_minus": 0.0, "p_two": 1.0, "p_one": 1.0}
+
+    ranks = stats.rankdata(np.abs(nz))
+    w_plus = float(ranks[nz > 0].sum())
+    w_minus = float(ranks[nz < 0].sum())
+
+    # method='auto': n<=50 用精确分布, 否则正态近似
+    p_two = float(stats.wilcoxon(a, b, alternative="two-sided",
+                                 method="auto").pvalue)
+    p_one = float(stats.wilcoxon(a, b, alternative=ONE_SIDED_ALTERNATIVE,
+                                 method="auto").pvalue)
+
+    return {"w_plus": w_plus, "w_minus": w_minus, "p_two": p_two, "p_one": p_one}
+
 
 def _permutation_test(diff: np.ndarray, n_perm: int = PERM_MONTE_CARLO_N,
                       seed: int = PERM_SEED) -> tuple[float, float]:
@@ -253,24 +283,20 @@ def three_method_test(
             t_stat, p_ttest = stats.ttest_rel(a, b)
             t_stat, p_ttest = float(t_stat), float(p_ttest)
 
-        # --- 2. Wilcoxon signed-rank test ---
-        # 当所有差值为 0 时 wilcoxon 会报错，需特判
-        if np.all(np.abs(diff) < 1e-15):
-            w_stat, p_wilcoxon = 0.0, 1.0
-        else:
-            # method='auto': n<=50 用精确分布, 否则正态近似
-            w_result = stats.wilcoxon(a, b, alternative='two-sided', method='auto')
-            w_stat, p_wilcoxon = float(w_result.statistic), float(w_result.pvalue)
+        # --- 2. Wilcoxon signed-rank test (双边 + 单边) ---
+        wilc = _wilcoxon_pair(a, b)
+        w_plus, w_minus = wilc["w_plus"], wilc["w_minus"]
+        p_wilcoxon_two, p_wilcoxon_one = wilc["p_two"], wilc["p_one"]
 
         # --- 3. Permutation test ---
         perm_t, p_perm = _permutation_test(diff)
 
         # --- 效应量 ---
         cohen_d = mean_d / std_d if std_d > 1e-15 else 0.0
-        # rank-biserial correlation (Wilcoxon 效应量): r = 1 - 2W/(n(n+1)/2)
-        # 其中 W = sum of positive ranks; scipy 返回的 statistic 就是 W+
-        max_w = n * (n + 1) / 2
-        rank_biserial = 1.0 - 2.0 * w_stat / max_w if max_w > 0 else 0.0
+        # rank-biserial correlation（带符号）: r = (W+ - W-) / (W+ + W-)
+        # r > 0 表示 ADFNet 逐折占优，r = ±1 表示全部折同向；含结（tie）时仍成立
+        w_total = w_plus + w_minus
+        rank_biserial = (w_plus - w_minus) / w_total if w_total > 0 else 0.0
 
         se = std_d / np.sqrt(n) if n > 0 else 0.0
         df = n - 1
@@ -283,7 +309,8 @@ def three_method_test(
             # t-test
             "t_stat": t_stat, "p_ttest": p_ttest,
             # wilcoxon
-            "w_stat": w_stat, "p_wilcoxon": p_wilcoxon,
+            "w_plus": w_plus, "w_minus": w_minus,
+            "p_wilcoxon_two": p_wilcoxon_two, "p_wilcoxon_one": p_wilcoxon_one,
             # permutation
             "perm_t": perm_t, "p_perm": p_perm,
             # effect sizes
@@ -293,13 +320,15 @@ def three_method_test(
             "ci_hi": mean_d + t_crit * se,
         })
 
-    # ── 第二轮: 分别对三种方法的 p 值做 BH FDR 校正 ──
+    # ── 第二轮: 分别对每种方法的 p 值族做 BH FDR 校正 ──
     p_ttest_all = [r["p_ttest"] for r in raw_rows]
-    p_wilc_all = [r["p_wilcoxon"] for r in raw_rows]
+    p_wilc_two_all = [r["p_wilcoxon_two"] for r in raw_rows]
+    p_wilc_one_all = [r["p_wilcoxon_one"] for r in raw_rows]
     p_perm_all = [r["p_perm"] for r in raw_rows]
 
     fdr_ttest = _bh_correction(p_ttest_all)
-    fdr_wilc = _bh_correction(p_wilc_all)
+    fdr_wilc_two = _bh_correction(p_wilc_two_all)
+    fdr_wilc_one = _bh_correction(p_wilc_one_all)
     fdr_perm = _bh_correction(p_perm_all)
 
     # ── 组装结果 ──
@@ -312,18 +341,26 @@ def three_method_test(
             f"mean_{BASELINE_NAME}": round(r["mean_b"], 6),
             "mean_diff": round(r["mean_d"], 6),
             "std_diff": round(r["std_d"], 6),
+            "p_floor_wilc_two": f"{2.0 / 2 ** r['n_folds']:.6e}",
+            "p_floor_wilc_one": f"{1.0 / 2 ** r['n_folds']:.6e}",
             # t-test
             "t_stat": round(r["t_stat"], 4),
             "p_ttest_raw": f"{r['p_ttest']:.6e}",
             "sig_ttest_raw": "Yes" if r["p_ttest"] < alpha else "No",
             "p_ttest_fdr": f"{fdr_ttest[i]:.6e}",
             "sig_ttest_fdr": "Yes" if fdr_ttest[i] < alpha else "No",
-            # wilcoxon
-            "w_stat": round(r["w_stat"], 4),
-            "p_wilc_raw": f"{r['p_wilcoxon']:.6e}",
-            "sig_wilc_raw": "Yes" if r["p_wilcoxon"] < alpha else "No",
-            "p_wilc_fdr": f"{fdr_wilc[i]:.6e}",
-            "sig_wilc_fdr": "Yes" if fdr_wilc[i] < alpha else "No",
+            # wilcoxon two-sided
+            "w_plus": round(r["w_plus"], 4),
+            "w_minus": round(r["w_minus"], 4),
+            "p_wilc_two_raw": f"{r['p_wilcoxon_two']:.6e}",
+            "sig_wilc_two_raw": "Yes" if r["p_wilcoxon_two"] < alpha else "No",
+            "p_wilc_two_fdr": f"{fdr_wilc_two[i]:.6e}",
+            "sig_wilc_two_fdr": "Yes" if fdr_wilc_two[i] < alpha else "No",
+            # wilcoxon one-sided (H1: ADFNet > baseline)
+            "p_wilc_one_raw": f"{r['p_wilcoxon_one']:.6e}",
+            "sig_wilc_one_raw": "Yes" if r["p_wilcoxon_one"] < alpha else "No",
+            "p_wilc_one_fdr": f"{fdr_wilc_one[i]:.6e}",
+            "sig_wilc_one_fdr": "Yes" if fdr_wilc_one[i] < alpha else "No",
             # permutation
             "p_perm_raw": f"{r['p_perm']:.6e}",
             "sig_perm_raw": "Yes" if r["p_perm"] < alpha else "No",
@@ -419,8 +456,10 @@ def main() -> None:
         hdr = (f"  {'metric':10s}  {'diff':>8s}  "
                f"{'p_t':>10s} {'sig':>3s}  "
                f"{'p_t_fdr':>10s} {'sig':>3s}  "
-               f"{'p_wilc':>10s} {'sig':>3s}  "
-               f"{'p_wilc_fdr':>10s} {'sig':>3s}  "
+               f"{'p_wilc2':>10s} {'sig':>3s}  "
+               f"{'p_wilc2_fdr':>10s} {'sig':>3s}  "
+               f"{'p_wilc1':>10s} {'sig':>3s}  "
+               f"{'p_wilc1_fdr':>10s} {'sig':>3s}  "
                f"{'p_perm':>10s} {'sig':>3s}  "
                f"{'p_perm_fdr':>10s} {'sig':>3s}  "
                f"{'d':>6s} {'r_rb':>6s}")
@@ -430,16 +469,20 @@ def main() -> None:
         for r in results:
             t_mark = "*" if r["sig_ttest_raw"] == "Yes" else " "
             t_fdr_mark = "*" if r["sig_ttest_fdr"] == "Yes" else " "
-            w_mark = "*" if r["sig_wilc_raw"] == "Yes" else " "
-            w_fdr_mark = "*" if r["sig_wilc_fdr"] == "Yes" else " "
+            w2_mark = "*" if r["sig_wilc_two_raw"] == "Yes" else " "
+            w2_fdr_mark = "*" if r["sig_wilc_two_fdr"] == "Yes" else " "
+            w1_mark = "*" if r["sig_wilc_one_raw"] == "Yes" else " "
+            w1_fdr_mark = "*" if r["sig_wilc_one_fdr"] == "Yes" else " "
             p_mark = "*" if r["sig_perm_raw"] == "Yes" else " "
             p_fdr_mark = "*" if r["sig_perm_fdr"] == "Yes" else " "
 
             print(f"  {r['metric']:10s}  {r['mean_diff']:+8.4f}  "
                   f"{float(r['p_ttest_raw']):10.4e} {t_mark:>3s}  "
                   f"{float(r['p_ttest_fdr']):10.4e} {t_fdr_mark:>3s}  "
-                  f"{float(r['p_wilc_raw']):10.4e} {w_mark:>3s}  "
-                  f"{float(r['p_wilc_fdr']):10.4e} {w_fdr_mark:>3s}  "
+                  f"{float(r['p_wilc_two_raw']):10.4e} {w2_mark:>3s}  "
+                  f"{float(r['p_wilc_two_fdr']):10.4e} {w2_fdr_mark:>3s}  "
+                  f"{float(r['p_wilc_one_raw']):10.4e} {w1_mark:>3s}  "
+                  f"{float(r['p_wilc_one_fdr']):10.4e} {w1_fdr_mark:>3s}  "
                   f"{float(r['p_perm_raw']):10.4e} {p_mark:>3s}  "
                   f"{float(r['p_perm_fdr']):10.4e} {p_fdr_mark:>3s}  "
                   f"{r['cohen_d']:+6.3f} {r['rank_biserial']:+6.3f}")
@@ -451,11 +494,17 @@ def main() -> None:
     else:
         print("  未执行任何检验，请在 DATA 区域填入数据。")
     print(f"  方法说明:")
-    print(f"    p_t / p_t_fdr     = Paired t-test (raw / BH 校正)")
-    print(f"    p_wilc / p_wilc_fdr = Wilcoxon signed-rank (raw / BH 校正)")
-    print(f"    p_perm / p_perm_fdr = Permutation test (raw / BH 校正)")
-    print(f"    d = Cohen's d, r_rb = rank-biserial correlation")
+    print(f"    p_t / p_t_fdr          = Paired t-test (raw / BH 校正)")
+    print(f"    p_wilc2 / p_wilc2_fdr  = Wilcoxon 双边 (raw / BH 校正) — 主表引用")
+    print(f"    p_wilc1 / p_wilc1_fdr  = Wilcoxon 单边 H1: ADFNet>{BASELINE_NAME} (raw / BH 校正)")
+    print(f"    p_perm / p_perm_fdr    = Permutation test (raw / BH 校正)")
+    print(f"    d = Cohen's d, r_rb = rank-biserial correlation (带符号, >0 表示 ADFNet 占优)")
     print(f"    * 表示 p < {args.alpha}")
+    print(f"  精确分布最小 p (所有折同向时):")
+    for exp_name, cfg in EXPERIMENTS.items():
+        n = cfg["n_folds"]
+        print(f"    {exp_name:11s} n={n:2d}  双边 {2.0 / 2 ** n:.4e}  "
+              f"单边 {1.0 / 2 ** n:.4e}")
     print(f"{'='*100}\n")
 
 
