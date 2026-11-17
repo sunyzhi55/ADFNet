@@ -2,17 +2,17 @@ exp_name: "ADFNet_Exp"
 seed: 42
 
 data:
-  root: "/path/to/FatigueGuardData"
+  root: "/data3/wangchangmiao/shenxy/Code/gaze/Data/FatigueGuardData/Datapreprocess_l2cs/20260826_after_tf_calibrate"
   task_mode: "easy"
   window_size: 256
-  stride: 64
+  stride: 128
   local_mean_size: 16
   landmark_dim: 10
   min_confidence: null
   per_sample_norm: true  # per-sample Min-Max normalization on raw drift → [0,1]
 
 gaipat:
-  root: "/path/to/GAIPATData"
+  root: "/data3/wangchangmiao/shenxy/Code/gaze/Data/GAIPAT_Data_20260719"
   window_size: 256
   local_mean_size: 16
   per_sample_norm: true  # GAIPAT deviation_cm → [0,1]，跨数据集必须启用
@@ -104,8 +104,15 @@ ablation:
   enable_wasserstein: true          # 分布特征 2：Wasserstein 距离（窗口与参考分布的偏移）
   enable_soft_dtw: true             # 分布特征 3：Soft-DTW 距离（可微时序对齐距离）
   enable_mamba: true         # Mamba-MLA 时序编码器
-  enable_group_prior: true   # 使用训练集（其他被试）alert 数据拟合参考分布；false 时仅用当前被试前 N% 数据
-  group_prior_fraction: 0.1  # w/o Group Prior 时，当前被试前 N% 时长用于拟合（默认 10%）
+  enable_group_prior: true   # true: 群体先验，用训练集（其他被试）alert 数据拟合参考分布
+                             # false: per-subject 自标定（selfcal）——每个被试（含训练被试）用自己
+                             #        alert 视频前 group_prior_fraction 比例的帧拟合自己的参考分布；
+                             #        帧级切分，标定帧不进入任何训练/测试窗口。仅支持 FatigueGuard。
+  group_prior_fraction: 0.1  # selfcal 模式：每个 alert 视频前 N% 帧作标定源（扫描 0.05/0.10/0.15）
+  group_prior_n_subjects: null  # 群体先验模式：仅用随机抽取的 N 个训练被试 alert 数据拟合；null=全部
+                                # （人数实验预设 group_n3/n5/n8/n10/n15）
+  group_prior_rep: 0            # 人数实验抽样重复编号：种子=(seed, rep)，不同 rep 抽不同被试子集，
+                                # 同一 N 跑 rep 0..R-1 后取均值（run_ablation.py --rep）
   temporal_encoder: "mamba"  # 时序编码器类型: mamba | lstm | transformer
   reference_distribution: "gamma"  # 基准分布类型: gamma | gaussian | lognormal | weibull | rayleigh | kde
 

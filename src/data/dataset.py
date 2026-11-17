@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Sequence
 
@@ -36,6 +36,7 @@ class ADFWindowDataset(Dataset):
         min_confidence: float | None = None,
         task_mode: str = "all",
         per_sample_norm: bool = False,
+        self_calibration_fraction: float | None = None,
     ) -> None:
         if sequences is None:
             if root is None:
@@ -46,21 +47,36 @@ class ADFWindowDataset(Dataset):
             raise ValueError("window_size must be positive")
         if stride <= 0:
             raise ValueError("stride must be positive")
+        if self_calibration_fraction is not None and not 0.0 < self_calibration_fraction <= 1.0:
+            raise ValueError(
+                f"self_calibration_fraction must be in (0, 1]; got {self_calibration_fraction}"
+            )
 
         self.window_size = window_size
         self.stride = stride
+        self.self_calibration_fraction = self_calibration_fraction
+        # subject_id -> 该被试全部 alert 视频前 B 帧的 drift 值（拼接），用于 per-subject 自标定
+        calibration: dict[str, list[np.ndarray]] = {}
         self.samples: list[WindowSample] = []
         for info in sequences:
             records = list(iter_jsonl(info.path))
             if min_confidence is not None:
                 records = [r for r in records if float(r.get("confidence", 1.0)) >= min_confidence]
-            if len(records) < window_size:
+            needs_calibration = self_calibration_fraction is not None and info.label == 0
+            if len(records) < window_size and not needs_calibration:
                 continue
 
             adf = compute_adf_features(records, info.task_type, local_mean_size, per_sample_norm)
+            # 帧级切分：alert 视频前 n_cal 帧仅作标定源，绝不进入任何窗口；
+            # 归一化/ADF 仍在整段视频上计算（与主方法一致），窗口起点从 n_cal 开始。
+            n_cal = 0
+            if needs_calibration:
+                n_cal = max(1, int(round(self_calibration_fraction * len(records))))
+                n_cal = min(n_cal, len(records))
+                calibration.setdefault(info.subject_id, []).append(adf[:n_cal, 0].copy())
             # The range upper bound intentionally drops the trailing fragment
             # when a sequence length is not divisible by stride/window size.
-            for start in range(0, len(records) - window_size + 1, stride):
+            for start in range(n_cal, len(records) - window_size + 1, stride):
                 end = start + window_size
                 window_records = records[start:end]
                 self.samples.append(
@@ -73,6 +89,10 @@ class ADFWindowDataset(Dataset):
                         path=info.path,
                     )
                 )
+        self.calibration_distances: dict[str, np.ndarray] = {
+            sid: np.concatenate(chunks, axis=0).astype(np.float32)
+            for sid, chunks in calibration.items()
+        }
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -122,6 +142,50 @@ class ADFWindowDataset(Dataset):
         ]
         return stats_mean.astype(np.float32), stats_std.astype(np.float32)
 
+    def attach_distribution_stats_per_subject(
+        self,
+        subject_refs: dict,
+        feature_window: int | None = None,
+        stats_mean: np.ndarray | None = None,
+        stats_std: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """按被试各自的参考分布计算分布特征（self-calibration 模式）。
+
+        subject_refs: subject_id -> ReferenceDistribution。每个窗口用**其所属被试**
+        的参考分布计算特征；标准化沿用全局 (train fold) mean/std，与主方法一致。
+        """
+        feat_dim = next(iter(subject_refs.values())).feat_dim if subject_refs else 3
+        if not self.samples:
+            mean = np.zeros(feat_dim, dtype=np.float32) if stats_mean is None else stats_mean.astype(np.float32)
+            std = np.ones(feat_dim, dtype=np.float32) if stats_std is None else stats_std.astype(np.float32)
+            return mean, std
+
+        stats = np.zeros((len(self.samples), feat_dim), dtype=np.float32)
+        by_subject: dict[str, list[int]] = {}
+        for idx, sample in enumerate(self.samples):
+            by_subject.setdefault(sample.subject_id, []).append(idx)
+        for sid, idxs in by_subject.items():
+            ref = subject_refs.get(sid)
+            if ref is None:
+                raise KeyError(
+                    f"No self-calibration reference for subject '{sid}'; "
+                    "build the dataset with self_calibration_fraction and fit per-subject references first"
+                )
+            adf = np.stack([self.samples[i].adf for i in idxs], axis=0)
+            feats = ref.features_numpy(adf, feature_window=feature_window)
+            stats[idxs] = np.nan_to_num(feats, nan=0.0, posinf=1.0e6, neginf=-1.0e6).astype(np.float32)
+
+        if stats_mean is None or stats_std is None:
+            stats_mean = stats.mean(axis=0).astype(np.float32)
+            stats_std = stats.std(axis=0).astype(np.float32)
+        stats_std = np.where(stats_std < 1.0e-6, 1.0, stats_std).astype(np.float32)
+        stats = ((stats - stats_mean) / stats_std).astype(np.float32)
+        self.samples = [
+            replace(sample, dist_stats=stats[idx].astype(np.float32))
+            for idx, sample in enumerate(self.samples)
+        ]
+        return stats_mean.astype(np.float32), stats_std.astype(np.float32)
+
     def attach_subject_labels(self, mapping: dict[str, int]) -> None:
         """按 train fold 的 subject_id->int 映射，给每个窗口打上身份标签。
 
@@ -143,28 +207,19 @@ class ADFWindowDataset(Dataset):
         ]
 
 
-def collect_alert_distances(dataset: ADFWindowDataset) -> np.ndarray:
-    values = [sample.adf[:, 0] for sample in dataset.samples if sample.label == 0]
+def collect_alert_distances(
+    dataset: ADFWindowDataset,
+    subjects: set[str] | None = None,
+) -> np.ndarray:
+    """收集训练集 alert 窗口的 drift 值，用于拟合群体参考分布。
+
+    subjects 非空时仅统计这些被试（group prior 人数实验：随机抽 N 人）。
+    """
+    values = [
+        sample.adf[:, 0]
+        for sample in dataset.samples
+        if sample.label == 0 and (subjects is None or sample.subject_id in subjects)
+    ]
     if not values:
         raise ValueError("No alert samples found in the training set; cannot fit Gamma reference")
-    return np.concatenate(values, axis=0).astype(np.float32)
-
-
-def collect_subject_prior_distances(
-    dataset: ADFWindowDataset,
-    fraction: float = 0.1,
-) -> np.ndarray:
-    """收集当前被试前 fraction 时长窗口的 drift 值（假设前段为清醒）。
-
-    用于 w/o Group Prior 消融：LOSO 下禁止访问其他被试的清醒数据，
-    仅用当前被试前 10%（默认）时长的数据拟合参考分布。
-    窗口按数据集中的原始顺序（即时间顺序）取前 N 个。
-    """
-    if not dataset.samples:
-        raise ValueError("Empty dataset; cannot collect subject prior distances")
-    if not 0.0 < fraction <= 1.0:
-        raise ValueError(f"fraction must be in (0, 1]; got {fraction}")
-    n_total = len(dataset.samples)
-    n_prior = max(1, int(n_total * fraction))
-    values = [dataset.samples[i].adf[:, 0] for i in range(n_prior)]
     return np.concatenate(values, axis=0).astype(np.float32)

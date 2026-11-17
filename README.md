@@ -51,7 +51,7 @@ After dual-branch fusion, the main task head outputs the fatigue prediction. The
 ## Core Components
 
 - **ADF three-channel features** — spatial drift (gaze–target distance), first-order difference (change rate), and local sliding mean (trend smoothing).
-- **Alert Gamma reference distribution** — a Gamma distribution fitted only on the alert samples of the current training fold (no test-subject leakage). It yields three distribution-shift features: mean log-likelihood, Wasserstein-1 distance, and Soft-DTW distance.
+- **Alert Gamma reference distribution** — a Gamma distribution fitted only on the alert samples of the current training fold (no test-subject leakage). It yields three distribution-shift features: mean log-likelihood, Wasserstein-1 distance, and Soft-DTW distance. In self-calibration mode (`enable_group_prior: false`) each subject instead gets an individual reference fitted from the first frames of their own alert video (see [Calibration & Data-Requirement Experiments](#calibration--data-requirement-experiments)).
 - **Mamba-MLA temporal encoder** — a selective state-space model (`mamba-ssm`) with residual connections, LayerNorm, and mean pooling over the time axis.
 - **GRL adversarial decoupling** — subject-ID classification with a gradient-reversal layer (cross-entropy + GRL) that removes personal gaze-habit noise. The reversal coefficient λ follows a sigmoid warm-up schedule, and the adversarial loss weight is decoupled from λ to avoid the effective λ² scaling of naive implementations.
 - **Task-mode filtering** — supports `easy`, `hard`, and `all` task-difficulty modes for training and evaluation.
@@ -322,6 +322,8 @@ ADFNet/
 │   ├── train.py                  # single-fold debugging
 │   ├── run_loso.py               # LOSO cross-validation
 │   ├── run_group_kfold.py        # GroupKFold cross-validation
+│   ├── run_ablation.py           # ablation launcher (selfcal_* / group_n* presets)
+│   ├── baseline_logreg.py        # logistic-regression baseline on deviation statistics
 │   └── evaluate.py               # checkpoint evaluation (single / batch)
 ├── src/
 │   ├── data/

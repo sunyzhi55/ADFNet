@@ -25,8 +25,11 @@ def _parse_ablation(ablation: dict | None) -> dict:
         "enable_mean_log_likelihood": True,  # 分布特征：平均对数似然
         "enable_wasserstein": True,          # 分布特征：Wasserstein 距离
         "enable_mamba": True,
-        "enable_group_prior": True,       # 使用训练集（其他被试）alert 数据拟合参考分布
-        "group_prior_fraction": 0.1,      # w/o Group Prior 时，当前被试前 N% 时长用于拟合
+        "enable_group_prior": True,       # True: 群体先验（训练集 alert 数据拟合参考分布）
+                                          # False: per-subject 自标定（每人用自己 alert 视频前 B 帧）
+        "group_prior_fraction": 0.1,      # 自标定模式：每个 alert 视频前 N% 帧作标定源（帧级切分，标定帧不进窗口）
+        "group_prior_n_subjects": None,   # 群体先验模式：仅随机抽 N 个训练被试的 alert 数据拟合；None=全部
+        "group_prior_rep": 0,             # 抽样重复编号（改变抽样种子，用于多次随机抽样取均值）
         "temporal_encoder": "mamba",  # mamba | lstm | transformer
         "reference_distribution": "gamma",  # gamma | gaussian | lognormal | weibull | rayleigh | kde
     }

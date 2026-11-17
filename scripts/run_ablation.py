@@ -26,7 +26,23 @@
 独立消融（不参与组合遍历）::
 
     enable_group_prior  - 群体先验（使用其他被试 alert 数据拟合参考分布）
-                          禁用后仅用当前被试前 10% 时长数据拟合（自校准）
+                          禁用后进入 per-subject 自标定模式（selfcal）：
+                          每个被试（train 与 val 一视同仁）用自己 alert 视频前
+                          group_prior_fraction 比例的**帧**拟合自己的参考分布；
+                          帧级切分，标定帧不进入任何训练/测试窗口。
+                          仅支持 FatigueGuard（GAIPAT 单 trial 只有 1 个窗口）。
+
+    A: 自标定 few-shot 扫描（回答"个体标定需要多少数据"）::
+
+        selfcal_05 / selfcal_10 / selfcal_15   # 每个 alert 视频前 5% / 10% / 15% 帧
+        # 后续加档位：在 PRESETS 里增加 {"enable_group_prior": False, "group_prior_fraction": x}
+
+    B: group prior 人数扫描（回答"群体基线最少需要几个人"）::
+
+        group_n3 / group_n5 / group_n8 / group_n10 / group_n15
+        # 仅随机抽 N 个训练被试的 alert 数据拟合群体参考分布，其余训练流程不变。
+        # 抽样种子 = (cfg.seed, rep)：同一 rep 可复现，不同 rep 抽到不同子集。
+        # 建议每个 N 跑 --rep 0..R-1 多次随机抽样，汇报时对 R 次取均值±std。
 
 替换实验（独立运行，不参与组合遍历）::
 
@@ -58,8 +74,18 @@
     # 分布特征消融：去掉全部三个分布特征
     nohup python scripts/run_ablation.py --preset no_dist_feats --cv loso --task-mode easy > result_no_dist_feats_loso_easy.log &
 
-    # w/o Group Prior：LOSO 下仅用当前被试前 10% 数据拟合参考分布
+    # w/o Group Prior（per-subject 自标定，标定源=每个 alert 视频前 10% 帧）
     python scripts/run_ablation.py --preset no_group_prior --cv loso
+
+    # A: 自标定 few-shot 扫描（5% / 10% / 15%）
+    python scripts/run_ablation.py --preset selfcal_05 --cv both --task-mode easy hard
+    python scripts/run_ablation.py --preset selfcal_10 --cv both --task-mode easy hard
+    python scripts/run_ablation.py --preset selfcal_15 --cv both --task-mode easy hard
+
+    # B: group prior 人数扫描（每个 N 跑 rep 0/1/2 三次随机抽样，取均值）
+    python scripts/run_ablation.py --preset group_n5 --cv loso --task-mode easy --rep 0
+    python scripts/run_ablation.py --preset group_n5 --cv loso --task-mode easy --rep 1
+    python scripts/run_ablation.py --preset group_n5 --cv loso --task-mode easy --rep 2
 
     # 全部 64 种组合
     python scripts/run_ablation.py --preset all_combinations
@@ -131,6 +157,19 @@ PRESETS: dict[str, dict | None] = {
     "no_wasserstein":  {"enable_wasserstein": False},          # 去掉 Wasserstein 距离
     "no_mamba":        {"enable_mamba": False},
     "no_group_prior":  {"enable_group_prior": False},
+    # ── A: per-subject 自标定 few-shot（每个被试用自己 alert 视频前 B% 帧拟合参考分布，
+    #       帧级切分，标定帧不进任何窗口；LOSO/KFold 均重训整个网络）──
+    "selfcal_05":      {"enable_group_prior": False, "group_prior_fraction": 0.05},
+    "selfcal_10":      {"enable_group_prior": False, "group_prior_fraction": 0.10},
+    "selfcal_15":      {"enable_group_prior": False, "group_prior_fraction": 0.15},
+    "selfcal_20":      {"enable_group_prior": False, "group_prior_fraction": 0.20},
+    # ── B: group prior 人数（仅随机抽 N 个训练被试的 alert 数据拟合群体参考分布；
+    #       配合 --rep 多次随机抽样取均值）──
+    "group_n3":        {"group_prior_n_subjects": 3},
+    "group_n5":        {"group_prior_n_subjects": 5},
+    "group_n8":        {"group_prior_n_subjects": 8},
+    "group_n10":       {"group_prior_n_subjects": 10},
+    "group_n15":       {"group_prior_n_subjects": 15},
     # ── 分布特征组合消融（验证三特征缺一不可）──
     "no_mll_wasserstein":      {"enable_mean_log_likelihood": False, "enable_wasserstein": False},
     "no_mll_softdtw":          {"enable_mean_log_likelihood": False, "enable_soft_dtw": False},
@@ -169,7 +208,17 @@ def ablation_label(overrides: dict) -> str:
     if "enable_grl_reversal" in overrides and not overrides["enable_grl_reversal"]:
         parts.append("no_grl_reversal")
     if "enable_group_prior" in overrides and not overrides["enable_group_prior"]:
-        parts.append("no_group_prior")
+        frac = overrides.get("group_prior_fraction")
+        if frac is not None:
+            parts.append(f"selfcal_f{int(round(float(frac) * 100)):02d}")
+        else:
+            parts.append("no_group_prior")
+    n_subjects = overrides.get("group_prior_n_subjects")
+    if n_subjects:
+        parts.append(f"group_n{n_subjects}")
+    rep = overrides.get("group_prior_rep", 0)
+    if rep:
+        parts.append(f"rep{rep}")
     enc = overrides.get("temporal_encoder")
     if enc and enc != "mamba":
         parts.append(enc)
@@ -196,9 +245,14 @@ def generate_all_combinations() -> list[dict]:
 
 
 def dataset_kwargs(cfg: dict) -> dict:
+    from training.trainer import self_calibration_fraction
     kwargs = dict(cfg["data"])
     kwargs.pop("root", None)
     kwargs.pop("task_mode", None)
+    fraction = self_calibration_fraction(cfg)
+    if fraction is not None:
+        # selfcal 模式：alert 视频前 B 帧只作标定源，建集时帧级预留
+        kwargs["self_calibration_fraction"] = fraction
     return kwargs
 
 
@@ -352,6 +406,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--n-splits", type=int, default=5)
     p.add_argument("--max-folds", type=int, default=None)
     p.add_argument("--device", default=None)
+    p.add_argument("--rep", type=int, default=0,
+                   help="group prior 人数实验的随机抽样重复编号（group_n* 预设用；"
+                        "不同 rep 抽到不同被试子集，多次运行后取均值）")
     # ── cross-dataset ──
     p.add_argument("--eval-mode", choices=EVAL_MODES, default=EVAL_FATIGUE,
                    help="fatigue | fatigue_to_gaipat | gaipat | gaipat_to_fatigue")
@@ -376,6 +433,13 @@ def main() -> None:
 
     preset_val = PRESETS[args.preset]
     overrides_list = generate_all_combinations() if preset_val is None else [preset_val]
+    if args.rep > 0:
+        overrides_list = [{**o, "group_prior_rep": args.rep} for o in overrides_list]
+    if train_on_gaipat and any(not o.get("enable_group_prior", True) for o in overrides_list):
+        raise SystemExit(
+            "self-calibration (enable_group_prior=false) is FatigueGuard-only: "
+            "GAIPAT trials are 256 frames (=1 window), frame-level calibration leaves nothing to test"
+        )
 
     # GAIPAT 无 easy/hard → task_mode 强制 all
     task_modes = ["all"] if train_on_gaipat else args.task_mode

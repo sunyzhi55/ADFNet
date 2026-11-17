@@ -75,9 +75,14 @@ def task_mode_from_args(cfg: dict, task_mode: str | None) -> str:
 
 
 def dataset_kwargs(cfg: dict) -> dict:
+    from training.trainer import self_calibration_fraction
     kwargs = dict(cfg["data"])
     kwargs.pop("root", None)
     kwargs.pop("task_mode", None)
+    fraction = self_calibration_fraction(cfg)
+    if fraction is not None:
+        # selfcal 模式：alert 视频前 B 帧只作标定源，建集时帧级预留
+        kwargs["self_calibration_fraction"] = fraction
     return kwargs
 
 

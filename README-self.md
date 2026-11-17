@@ -76,7 +76,7 @@ ADFNet/
 ## 核心组件
 
 - **ADF 三通道特征**：空间漂移（gaze-target 距离）、一阶差分（变化率）、局部滑动均值（趋势平滑）。
-- **Gamma 清醒基准分布**：仅使用当前训练 fold 的 alert 样本拟合 Gamma 分布（也支持 Gaussian / LogNormal / Weibull / Rayleigh / KDE 替换），计算 Mean Log-Likelihood、Wasserstein 距离、Soft-DTW 距离作为分布偏移特征，避免测试主体泄露。
+**Alert Gamma参考分布**：仅在当前训练折的警觉样本上拟合得到的Gamma分布（无测试被试信息泄露）。该分布可生成三类分布偏移特征：平均对数似然度、Wasserstein-1距离与Soft-DTW距离。在自校准模式（`enable_group_prior: false`）下，每位被试将替换为使用基于自身警觉视频起始帧拟合得到的个体参考分布.
 - **Mamba-MLA 时序编码器**：基于 `mamba-ssm` 的选择性状态空间模型，带残差连接和 LayerNorm，mean pooling 输出。
 - **GRL 对抗解耦**：以 subject_id 分类为对抗目标（交叉熵 + GRL），剥离个人身份/注视习惯噪声。身份标签与疲劳标签正交（每被试 alert/sleep 各半），对抗擦除不会系统性擦除疲劳信号。
 - **任务模式过滤**：支持 `easy`、`hard`、`all` 三种训练/评估模式。
@@ -134,6 +134,63 @@ python scripts/evaluate.py \
   --run-dir outputs/<timestamp>_ADFNet_Exp_loso/ \
   --task-mode hard
 ```
+
+### 简易基线模型（逻辑回归）
+
+基于简单注视偏移统计量（漂移通道的窗口级`mean`与`variance`）构建的被试独立逻辑回归基线，其运行**协议与ADFNet完全一致**——采用相同的窗口划分方式、相同的折数划分（LOSO / `split.explicit_folds`）、相同的评价指标、相同的决策阈值，因此各折结果可逐一配对对比：
+
+```bash
+# LOSO + KFold, easy + hard (default features: mean + variance)
+nohup python scripts/baseline_logreg.py --cv both --task-mode easy hard > result_20261026_baseline_logreg.out &
+
+# richer statistics (mean, var, median, IQR, skew, mean|diff|)
+python scripts/baseline_logreg.py --cv loso --task-mode easy --features rich
+```
+
+调参协议（同样会写入每次运行目录下的`protocol.json`文件）：
+采用sklearn库的`LogisticRegression`模型（L2正则化、lbfgs求解器、`max_iter=2000`、`class_weight="balanced"`）；
+参数`C ∈ {0.01, 0.1, 1, 10}`通过`GroupKFold`（按训练被试分组，最多4次划分）**在训练折内部**以平均AUC为准则进行选择；特征的z-score标准化仅在训练折上拟合。输出各折的CSV文件，列布局与`loso_metrics_*.csv`一致（额外包含`C_selected`列），可直接被`scripts/significance_test-constrast.py`调用。
+
+---
+
+## 校准实验与数据需求实验
+
+通过两组实验量化ADFNet在实际部署中的数据需求（两组实验均由`scripts/run_ablation.py`驱动，仅针对FatigueGuard数据集）。
+
+### A. 少样本个体自校准（`selfcal_*`）
+
+将群体警觉先验替换为**逐被试参考分布**，该分布由每位被试自身的短时长警觉基线拟合得到，即少样本个体校准场景。实验协议如下：
+
+- **校准数据来源**：仅取自每位被试自身*警觉状态*视频的前`group_prior_fraction`比例的**帧**（帧级划分；困倦状态视频绝不用于校准，全程作为测试数据）。
+- **帧级排除规则**：校准帧不会进入任何训练/测试窗口；所有窗口均从`frames[B:]`开始截取（`B = round(fraction × 视频长度)`）。样本级的最小-最大归一化仍基于划分前的完整视频计算。
+- **单被试单参考分布**：每位被试（包括训练集和验证集）都使用自身的参考分布；每个窗口的分布特征均以对应被试的参考分布为基准计算。不存在 pooled 或合并的参考分布——该规则在LOSO和KFold两种划分方式下均适用。
+- **全量重训练**：每一折都基于自校准后的特征对整个网络进行重训练（`enable_group_prior: false`）。
+
+```bash
+# calibration-budget sweep: first 5% / 10% / 15% of each alert video
+CUDA_VISIBLE_DEVICES=0 nohup python scripts/run_ablation.py --preset selfcal_05 --cv loso --task-mode easy hard > result_20261026_loso_selfcal_05.out &
+CUDA_VISIBLE_DEVICES=1 nohup python scripts/run_ablation.py --preset selfcal_10 --cv loso --task-mode easy hard > result_20261026_loso_selfcal_10.out &
+CUDA_VISIBLE_DEVICES=2 nohup python scripts/run_ablation.py --preset selfcal_15 --cv loso --task-mode easy hard > result_20261026_loso_selfcal_15.out &
+nohup python scripts/baseline_logreg.py --cv both --task-mode easy hard > result_20261026_baseline_logreg.out &
+```
+
+遍历不同的校准数据量并绘制性能随校准数据规模的变化曲线，即可得到少样本学习曲线（可通过添加包含其他`group_prior_fraction`取值的预设配置来增加更多数据量级）。模型检查点会存储每位被试拟合后的参考分布（`subject_references`），因此`scripts/evaluate.py`可精确复现校准过程；训练阶段未见过的被试会基于自身的警觉帧实时完成校准。
+
+注意：自校准**不适用于GAIPAT数据集**——GAIPAT的每个试次恰好包含256帧（即一个窗口），经过帧级划分后没有剩余帧可用于测试。
+
+### B. 群体先验规模（`group_n*`）
+
+用于回答“构建群体警觉基线需要多少位被试”的问题：仅从**N名训练被试**的警觉数据中随机抽取子集来拟合群体参考分布（训练流程的其余部分保持不变）。
+
+```bash
+# N ∈ {3, 5, 8, 10, 15}; repeat each N with different random draws via --rep
+python scripts/run_ablation.py --preset group_n5 --cv loso --task-mode easy --rep 0
+python scripts/run_ablation.py --preset group_n5 --cv loso --task-mode easy --rep 1
+python scripts/run_ablation.py --preset group_n5 --cv loso --task-mode easy --rep 2
+```
+
+采样种子为`(cfg.seed, rep)`：相同的`rep`取值可完全复现实验结果，不同的`rep`会抽取不同的被式子集。对每个N值运行`--rep 0..R-1`次，报告多次抽取结果的均值±标准差，以消除被试选择带来的随机性影响。`N = 完整训练集`（对应预设配置`full`）作为性能上限基准。
+
 
 ## FatigueGuard 数据集
 
