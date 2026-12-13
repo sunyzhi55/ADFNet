@@ -9,7 +9,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from data.features import average_landmarks, compute_adf_features, nearest_target_distance, sliding_mean
-from models.distribution import soft_dtw_distance
 
 
 def test_nearest_target_distance_for_hard_targets() -> None:
@@ -44,15 +43,10 @@ def test_compute_adf_features_easy_shape_and_diff() -> None:
 
 def test_average_landmarks_handles_inconsistent_shapes() -> None:
     records = [
-        {"landmarks": [[1.0, 2.0], [3.0, 4.0]]},
-        {"landmarks": [[5.0, 6.0]]},
-        {"landmarks": []},
+        {"RetinaFace_landmarks": [[1.0, 2.0], [3.0, 4.0]]},
+        {"RetinaFace_landmarks": [[5.0, 6.0]]},
+        {"RetinaFace_landmarks": []},
     ]
     landmarks = average_landmarks(records, landmark_dim=6)
     assert landmarks.shape == (6,)
     np.testing.assert_allclose(landmarks, [3.0, 4.0, 1.5, 2.0, 0.0, 0.0])
-
-
-def test_soft_dtw_distance_is_finite() -> None:
-    value = soft_dtw_distance(np.arange(8, dtype=np.float32), np.arange(4, dtype=np.float32), gamma=1.0)
-    assert np.isfinite(value)

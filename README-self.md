@@ -1,6 +1,6 @@
 # ADFNet：任务完成驱动的跨受试者疲劳检测框架
 
-ADFNet 基于 TF-GAM 与网络架构流程实现。模型将疲劳/专注状态建模为视线动态与任务目标轨迹之间的耦合质量，并通过 **Gamma 分布偏移**、**Mamba-MLA 时序编码**和 **GRL 对抗解耦**提升跨受试者泛化能力。
+ADFNet 基于 TF-GAM 与网络架构流程实现。模型将疲劳/专注状态建模为视线动态与任务目标轨迹之间的耦合质量，并通过 **Gamma 分布偏移**与 **Mamba-MLA 时序编码**提升跨受试者泛化能力。
 
 ## 项目结构
 
@@ -12,11 +12,11 @@ ADFNet/
 │   ├── train.py                  # 单 fold 调试
 │   ├── run_loso.py               # LOSO 交叉验证
 │   ├── run_group_kfold.py        # GroupKFold 交叉验证
-│   ├── run_ablation.py           # 消融实验启动器（64 组合 + LSTM/Transformer 替换）
+│   ├── run_ablation.py           # 消融实验启动器（16 组合 + LSTM/Transformer 替换）
+│   ├── identity_probe.py         # 身份探针：冻结编码器 + 录像级身份线性分类
 │   ├── evaluate.py               # checkpoint 评估（单模型/批量）
 │   ├── check_session_confound.py # 诊断：session 混淆检查
-│   ├── diagnose_grl_trajectory.py# 诊断：GRL 训练轨迹分析
-│   └── visualize_face_features.py# 诊断：面部特征编码可视化
+│   └── visualize_adf_deviation.py# 诊断：ADF 偏移可视化
 ├── src/
 │   ├── data/
 │   │   ├── dataset.py            # ADFWindowDataset, WindowSample
@@ -26,13 +26,13 @@ ADFNet/
 │   │   └── split.py              # SubjectFold, loso_folds, group_kfold_folds
 │   ├── models/
 │   │   ├── adfnet.py             # ADFNet 主模型（支持 ablation 配置）
-│   │   ├── distribution.py       # GammaReference, DistributionBranch, soft-DTW
-│   │   ├── grl.py                # GradientReverseLayer
-│   │   ├── heads.py              # VigilanceHead, SubjectDiscriminator
+│   │   ├── distribution.py       # GammaReference, DistributionBranch
+│   │   ├── heads.py              # VigilanceHead
 │   │   └── mamba_encoder.py      # Mamba / LSTM / Transformer 时序编码器
 │   ├── training/
-│   │   ├── losses.py             # ADFNetLoss, grl_lambda_schedule
+│   │   ├── losses.py             # ADFNetLoss
 │   │   ├── metrics.py            # binary_metrics
+│   │   ├── probe.py              # 录像级身份探针工具（协议/聚合/分类器）
 │   │   ├── seed.py               # set_seed
 │   │   └── trainer.py            # train_fold, evaluate_checkpoint
 │   └── utils/
@@ -40,9 +40,10 @@ ADFNet/
 │       ├── config.py             # load_config, save_hparams
 │       └── logging.py            # setup_logger
 ├── tests/
-│   ├── test_ablation.py          # 消融配置测试（26 项）
+│   ├── test_ablation.py          # 消融配置测试
 │   ├── test_dataset.py
 │   ├── test_features.py
+│   ├── test_identity_probe.py    # 身份探针测试
 │   ├── test_metrics.py
 │   └── test_model_forward.py
 └── requirements.txt
@@ -57,28 +58,25 @@ ADFNet/
                           └─────────────────────┘
                                                         ┌──────────┐
                           ┌─────────────────────┐       │          │   ┌───────────────┐
-  dist_stats [B,3] ──────▶│   分布偏移分支       │──▶ dist_feature  │ concat │──▶ fusion_feature
-  (log-lik, wass, sdtw)   │ (Gamma/LogNormal/   │   [B, dist_dim]  │        │   [B, fusion_dim]
+  dist_stats [B,2] ──────▶│   分布偏移分支       │──▶ dist_feature  │ concat │──▶ fusion_feature
+  (log-lik, wass)         │ (Gamma/LogNormal/   │   [B, dist_dim]  │        │   [B, fusion_dim]
                           │  Gaussian/Weibull/  │       └──────────┘   └───────┬───────┘
-                          │  Rayleigh/KDE + MLP)│
+                          │  Rayleigh/KDE + MLP)│                               │
+                          └─────────────────────┘                               ▼
+                                                                        VigilanceHead
+                                                                        (疲劳二分类)
                                                                                │
-                                                              ┌────────────────┼────────────────┐
-                                                              ▼                │                ▼
-                                                     VigilanceHead             │         GRL → SubjectDiscriminator
-                                                     (疲劳二分类)              │         (身份对抗, 梯度反转)
-                                                              │                │                │
-                                                              ▼                │                ▼
-                                                       vigilance_logit         │         subject_logit
+                                                                               ▼
+                                                                        vigilance_logit
 ```
 
-双分支融合后经主任务头输出疲劳预测；GRL 对抗头从融合特征中剥离身份信息（subject_id），迫使编码器学习跨被试通用的疲劳表征。
+双分支融合后经主任务头输出疲劳预测；训练目标为疲劳二分类的二元交叉熵损失。
 
 ## 核心组件
 
 - **ADF 三通道特征**：空间漂移（gaze-target 距离）、一阶差分（变化率）、局部滑动均值（趋势平滑）。
-**Alert Gamma参考分布**：仅在当前训练折的警觉样本上拟合得到的Gamma分布（无测试被试信息泄露）。该分布可生成三类分布偏移特征：平均对数似然度、Wasserstein-1距离与Soft-DTW距离。在自校准模式（`enable_group_prior: false`）下，每位被试将替换为使用基于自身警觉视频起始帧拟合得到的个体参考分布.
+- **Alert Gamma参考分布**：仅在当前训练折的警觉样本上拟合得到的Gamma分布（无测试被试信息泄露）。该分布可生成两类分布偏移特征：平均对数似然度与Wasserstein-1距离。在自校准模式（`enable_group_prior: false`）下，每位被试将替换为使用基于自身警觉视频起始帧拟合得到的个体参考分布。
 - **Mamba-MLA 时序编码器**：基于 `mamba-ssm` 的选择性状态空间模型，带残差连接和 LayerNorm，mean pooling 输出。
-- **GRL 对抗解耦**：以 subject_id 分类为对抗目标（交叉熵 + GRL），剥离个人身份/注视习惯噪声。身份标签与疲劳标签正交（每被试 alert/sleep 各半），对抗擦除不会系统性擦除疲劳信号。
 - **任务模式过滤**：支持 `easy`、`hard`、`all` 三种训练/评估模式。
 - **LOSO 与 GroupKFold**：按 subject 物理隔离的交叉验证策略。
 
@@ -351,8 +349,8 @@ python scripts/run_ablation.py --preset full --eval-mode fatigue_to_gaipat --gai
 nohup python scripts/run_ablation.py --preset full --eval-mode fatigue_to_gaipat --gaipat-dir /data3/wangchangmiao/shenxy/Code/gaze/GAIPAT_Data_20260719 > result_ablation_full_fatigue_to_gaipat_0720.out &
 
 
-# 去掉 GRL 的跨数据集评估
-python scripts/run_ablation.py --preset no_grl --eval-mode fatigue_to_gaipat --gaipat-dir /path/to/gaipat
+# 去掉 Gamma 分布分支的跨数据集评估
+python scripts/run_ablation.py --preset no_gamma --eval-mode fatigue_to_gaipat --gaipat-dir /path/to/gaipat
 
 # GAIPAT 同源消融
 python scripts/run_ablation.py --preset all_combinations --eval-mode gaipat --gaipat-dir /path/to/gaipat --cv loso
@@ -379,16 +377,21 @@ outputs/<run_dir>/
 
 ### 消融维度
 
-6 个二值开关（2^6 = 64 种组合）：
+4 个二值开关（2^4 = 16 种组合）：
 
 | 开关 | 组件 | 禁用方式 |
 |------|------|----------|
 | `enable_gamma` | Gamma 分布对齐流 | 移除 DistributionBranch + GammaReference |
-| `enable_grl` | GRL 对抗解耦 | 移除梯度反转层 + 身份判别器 |
 | `enable_diff` | 一阶差分通道 | ADF channel 1 置零 |
 | `enable_sliding_mean` | 滑动均值通道 | ADF channel 2 置零 |
-| `enable_soft_dtw` | Soft-DTW 距离 | 分布特征维度 3 → 2 |
 | `enable_mamba` | Mamba-MLA 时序编码器 | 移除整个时序分支 |
+
+分布特征开关（2 个，各自可独立消融）：
+
+| 开关 | 组件 | 禁用方式 |
+|------|------|----------|
+| `enable_mean_log_likelihood` | 平均对数似然 | 分布特征维度 2 → 1 |
+| `enable_wasserstein` | Wasserstein 距离 | 分布特征维度 2 → 1 |
 
 1 个独立消融（不参与组合遍历）：
 
@@ -422,10 +425,10 @@ outputs/<run_dir>/
 ```yaml
 ablation:
   enable_gamma: true
-  enable_grl: true
   enable_diff: true
   enable_sliding_mean: true
-  enable_soft_dtw: true
+  enable_mean_log_likelihood: true
+  enable_wasserstein: true
   enable_mamba: true
   enable_group_prior: true              # 使用其他被试 alert 数据拟合参考分布
   group_prior_fraction: 0.1             # w/o Group Prior 时当前被试前 N% 时长
@@ -441,16 +444,18 @@ python scripts/run_ablation.py --preset full
 
 # 单个消融
 python scripts/run_ablation.py --preset no_gamma
-python scripts/run_ablation.py --preset no_grl
+nohup python scripts/run_ablation.py --preset no_gamma --task-mode easy --cv loso > result_no_gamma_easy_loso.out &
+nohup python scripts/run_ablation.py --preset no_gamma --task-mode hard --cv loso > result_no_gamma_hard_loso.out &
 python scripts/run_ablation.py --preset no_diff
 python scripts/run_ablation.py --preset no_sliding_mean
-python scripts/run_ablation.py --preset no_soft_dtw
+nohup python scripts/run_ablation.py --preset no_mll --task-mode easy --cv loso > result_no_mll_easy_loso.out &
+nohup python scripts/run_ablation.py --preset no_wasserstein --task-mode hard --cv loso > result_no_wasserstein_hard_loso.out &
 python scripts/run_ablation.py --preset no_mamba
 
 # w/o Group Prior（LOSO 下仅用当前被试前 10% 数据拟合参考分布）
 python scripts/run_ablation.py --preset no_group_prior --cv loso
 
-# 全部 64 种组合
+# 全部 16 种组合
 python scripts/run_ablation.py --preset all_combinations
 
 # LSTM / Transformer 替换
@@ -465,7 +470,7 @@ python scripts/run_ablation.py --preset weibull
 python scripts/run_ablation.py --preset rayleigh
 
 # 仅 kfold + easy（加速调试）
-python scripts/run_ablation.py --preset no_grl --cv kfold --task-mode easy
+python scripts/run_ablation.py --preset no_gamma --cv kfold --task-mode easy
 
 # 指定 GPU
 python scripts/run_ablation.py --preset all_combinations --device cuda:1
@@ -478,7 +483,7 @@ python scripts/run_ablation.py --preset all_combinations --max-folds 1
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `--preset` | `full` | 消融预设：`full`, `no_gamma`, `no_grl`, `no_diff`, `no_sliding_mean`, `no_soft_dtw`, `no_mamba`, `no_group_prior`, `all_combinations`, `lstm`, `transformer`, `gaussian`, `kde`, `lognormal`, `weibull`, `rayleigh` |
+| `--preset` | `full` | 消融预设：`full`, `no_gamma`, `no_diff`, `no_sliding_mean`, `no_mll`, `no_wasserstein`, `no_dist_feats`, `no_mamba`, `no_group_prior`, `all_combinations`, `lstm`, `transformer`, `gaussian`, `kde`, `lognormal`, `weibull`, `rayleigh` |
 | `--cv` | `both` | 交叉验证：`kfold`, `loso`, `both` |
 | `--task-mode` | `easy hard` | 任务难度，可多选 |
 | `--config` | `configs/default.yaml` | 基线配置文件 |
@@ -501,7 +506,6 @@ outputs/ablation/
 │   ├── loso_easy/ ...
 │   └── loso_hard/ ...
 ├── {timestamp}_no_gamma/ ...
-├── {timestamp}_no_grl/ ...
 ├── {timestamp}_lstm/ ...
 └── {timestamp}_ablation_summary.csv   # 全部结果汇总
 ```
@@ -513,38 +517,38 @@ outputs/ablation/
 `run_ablation.py` 是串行的（前一个跑完后一个才开始）。在服务器上推荐使用 `scripts/run_all_ablations.sh` 将所有实验以 `nohup` 并行提交到多张 GPU：
 
 ```bash
-# 全部实验（64 组合 + LSTM/Transformer/Gaussian/KDE/LogNormal/Weibull/Rayleigh 替换），自动分配所有 GPU
+# 全部实验（16 组合 + LSTM/Transformer/Gaussian/KDE/LogNormal/Weibull/Rayleigh 替换），自动分配所有 GPU
 bash scripts/run_all_ablations.sh all
 
 # 指定 GPU 和并行度
 bash scripts/run_all_ablations.sh all --gpus "0 1 2 3" --max-parallel 2
 
-# 仅 64 种组合
+# 仅 16 种组合
 bash scripts/run_all_ablations.sh combinations
 
-# 仅 LSTM 替换的 32 种组合
+# 仅 LSTM 替换的 8 种组合
 bash scripts/run_all_ablations.sh lstm
 
-# 仅 Transformer 替换的 32 种组合
+# 仅 Transformer 替换的 8 种组合
 bash scripts/run_all_ablations.sh transformer
 
-# 仅 Gaussian 替换的 32 种组合
+# 仅 Gaussian 替换的 8 种组合
 bash scripts/run_all_ablations.sh gaussian
 
-# 仅 KDE 替换的 32 种组合
+# 仅 KDE 替换的 8 种组合
 bash scripts/run_all_ablations.sh kde
 
-# 仅 LogNormal 替换的 32 种组合
+# 仅 LogNormal 替换的 8 种组合
 bash scripts/run_all_ablations.sh lognormal
 
-# 仅 Weibull 替换的 32 种组合
+# 仅 Weibull 替换的 8 种组合
 bash scripts/run_all_ablations.sh weibull
 
-# 仅 Rayleigh 替换的 32 种组合
+# 仅 Rayleigh 替换的 8 种组合
 bash scripts/run_all_ablations.sh rayleigh
 
 # 单个预设
-bash scripts/run_all_ablations.sh single no_grl
+bash scripts/run_all_ablations.sh single no_gamma
 bash scripts/run_all_ablations.sh single full
 bash scripts/run_all_ablations.sh single no_group_prior
 
@@ -570,7 +574,6 @@ outputs/ablation/
 ├── full/loso_hard/         # 完整模型, loso, hard
 ├── no_gamma/kfold_easy/    # 去掉 Gamma 分布, kfold, easy
 ├── no_gamma/loso_hard/
-├── no_grl/...              # 去掉 GRL
 ├── lstm/...                # LSTM 替换
 ├── logs/                   # 所有实验的日志
 │   ├── full_kfold_easy.log
@@ -584,18 +587,18 @@ outputs/ablation/
 `run_loso.py` 和 `run_group_kfold.py` 均支持 `--ablation` 参数，可以直接在命令行覆盖消融配置，无需修改 YAML：
 
 ```bash
-# 去掉 GRL 的 LOSO
+# 去掉 Gamma 分布分支的 LOSO
 python scripts/run_loso.py \
   --task-mode easy \
-  --ablation enable_grl=false \
-  --exp-name ablation_no_grl
+  --ablation enable_gamma=false \
+  --exp-name ablation_no_gamma
 
-# 去掉 Gamma + 去掉 Soft-DTW 的 KFold
+# 去掉 Gamma + 去掉一阶差分通道的 KFold
 python scripts/run_group_kfold.py \
   --task-mode hard \
-  --ablation enable_gamma=false enable_soft_dtw=false \
-  --exp-name ablation_noGamma_noSDTW \
-  --output-dir ./outputs/ablation/noGamma_noSDTW
+  --ablation enable_gamma=false enable_diff=false \
+  --exp-name ablation_noGamma_noDiff \
+  --output-dir ./outputs/ablation/noGamma_noDiff
 
 # LSTM 替换
 python scripts/run_loso.py \
@@ -636,41 +639,73 @@ CUDA_VISIBLE_DEVICES=6 nohup python scripts/run_loso.py --task-mode hard > resul
 CUDA_VISIBLE_DEVICES=0 nohup python scripts/run_loso.py \
   --config configs/default.yaml \
   --task-mode easy \
-  --ablation enable_grl=false \
-  --exp-name ablation_no_grl \
-  --output-dir ./outputs/ablation/no_grl/loso_easy \
-  > logs/no_grl_loso_easy.log 2>&1 &
+  --ablation enable_gamma=false \
+  --exp-name ablation_no_gamma \
+  --output-dir ./outputs/ablation/no_gamma/loso_easy \
+  > logs/no_gamma_loso_easy.log 2>&1 &
 ```
 
+## 身份探针实验
 
+`scripts/identity_probe.py` 用于回答：**状态识别模型学到的表征中，还保留多少能够跨条件识别同一个人的信息？**
+
+### 协议
+
+1. **先训练状态识别模型，再冻结编码器。** 使用标准 LOSO 流程（`task_mode=all`，每折 19 名训练侧被试的全部 4 条录像）训练 ADFNet；加载 `best.pt` 后冻结所有参数，只读取融合表征 `fusion_feature`，探针训练不更新编码器。
+2. **每条录像一个特征向量。** 提取该录像所有窗口的 `fusion_feature`，在录像内取平均。
+3. **只用当前 LOSO 折的 19 名训练侧被试。** 共 76 条录像（19 人 × easy/hard × alert/sleepy），构成 19 类身份分类任务；外层留出的第 20 人既不参与探针训练，也不参与测试。
+4. **跨条件训练/测试。** 每种划分使用 38 条录像训练、另 38 条录像测试，两侧录像不同但包含相同的 19 人：
+   - `alert → sleepy`
+   - `sleepy → alert`
+   - `easy → hard`
+   - `hard → easy`
+5. **线性分类器。** `StandardScaler` 只在探针训练录像上拟合；随后训练类别平衡、L2 正则化的逻辑回归（`C=1`，`max_iter=3000`，`lbfgs`）。
+6. **录像级身份准确率。** 先在每个种子内对 4 种协议 × 20 个外层折求平均，再对 seeds 42–46 求平均；随机机会水平为 `1/19 = 5.26%`。
+
+### 用法
+
+```bash
+# 完整流程：缺失的 state model 自动训练，已有 checkpoint 自动复用
+nohup python scripts/identity_probe.py --config configs/default.yaml --seeds 42 43 44 45 46 --output-dir outputs/identity_probe > result_20261213_identity_probe.out &
+
+# 复用已训练好的各 seed LOSO 目录（目录内为 loso_XX_all/best.pt）
+# 支持通配符，自动取最近修改的匹配目录
+python scripts/identity_probe.py \
+  --config configs/default.yaml \
+  --seeds 42 43 44 45 46 \
+  --run-dir-template "outputs/loso_all_seed{seed}_*" \
+  --output-dir outputs/identity_probe
+
+# 可选：先用 run_loso 为每个 seed 训练 all-mode 状态模型
+python scripts/run_loso.py --task-mode all --seed 42 --output-dir outputs/loso_all_seed42
+
+# 如果只有主实验的 task-specific 模型（loso_XX_easy / loso_XX_hard），可用其中
+# 一个模型编码全部四类录像。注意：这是补充分析，该模型训练时未见过另一个任务。
+python scripts/identity_probe.py \
+  --config configs/default.yaml \
+  --seeds 42 \
+  --run-dir-template "/path/to/outputs_..._easy" \
+  --checkpoint-task-mode easy \
+  --output-dir outputs/identity_probe_easy
+
+# 调试：只跑第一个外层折、只训练 1 个 epoch
+python scripts/identity_probe.py --seeds 42 --max-folds 1 --epochs 1
+```
+
+### 输出
 
 ```
-CUDA_VISIBLE_DEVICES=0 nohup python scripts/run_loso.py   --config configs/default.yaml   --task-mode easy   --ablation enable_grl=false   --exp-name ablation_no_grl > result_no_grl_loso_easy.log & 
-
-
-
-CUDA_VISIBLE_DEVICES=0 nohup python scripts/run_loso.py   --config configs/default.yaml   --task-mode hard   --ablation enable_grl=false   --exp-name ablation_no_grl > result_no_grl_loso_hard_0724.log & 
-
-nohup python scripts/run_loso.py   --config configs/default.yaml   --task-mode easy   --ablation enable_gamma=false   --exp-name ablation_no_gamma   --output-dir ./outputs/ablation/no_gamma/loso_easy   > no_gamma_loso_easy.log & 
-
-CUDA_VISIBLE_DEVICES=3 nohup python scripts/run_loso.py   --config configs/default.yaml   --task-mode easy   --ablation enable_gamma=false   --exp-name ablation_no_gamma   --output-dir ./outputs/ablation/no_gamma/loso_easy  > no_gamma_loso_easy.log &
+outputs/identity_probe/
+├── seed42/loso_XX_all/best.pt              # 状态模型 checkpoint（复用/新训练）
+├── identity_probe_fold_metrics.csv         # seed × fold × protocol 明细
+├── identity_probe_seed_summary.csv         # 每个种子的均值/标准差
+├── identity_probe_protocol_summary.csv     # 四种协议跨种子汇总
+└── identity_probe_summary.json             # 最终均值、机会水平、协议与配置
 ```
 
+可选 `--feature temporal|distribution` 分别探查纯时序分支或纯分布分支；默认 `fusion`（最终融合表征）。`--max-folds`、`--epochs`、`--device`、`--batch-size` 仅用于调试/加速。
 
-```
-# 训练 w/o GRL reversal 消融
-CUDA_VISIBLE_DEVICES=1 nohup python scripts/run_loso.py --ablation enable_grl_reversal=false --exp-name ablation_no_grl_reversal --task-mode easy > result_no_grl_reversal_loso_easy_0726.out &
-
-# 或用预设
-python scripts/run_ablation.py --preset no_grl_reversal
-
-# 训练完成后，运行探针分析
-python scripts/probe_identity_tsne.py \
-    --checkpoints full=outputs/full/fold0/best.pt \
-                  no_grl_reversal=outputs/ablation_no_grl_reversal/fold0/best.pt \
-                  no_idah=outputs/ablation_no_grl/fold0/best.pt \
-    --task-mode hard
-```
+**解读**：准确率明显高于 `5.26%`，说明状态识别表征仍保留可跨录像条件迁移的身份信息；越接近机会水平，说明表征越接近身份不变。
 
 ## 数据划分：验证集与测试集
 
@@ -728,7 +763,7 @@ group_kfold_metrics_<task_mode>.csv
 
 混淆矩阵：`cm_tn`, `cm_fp`, `cm_fn`, `cm_tp`
 
-训练记录中每个指标带 `train_`/`val_` 前缀，另含 `train_loss`, `val_loss`, `grl_lambda`, `adv_ce`, `subject_acc`。
+训练记录中每个指标带 `train_`/`val_` 前缀，另含 `train_loss`, `val_loss`。
 
 `final_metrics.csv` 额外包含：`best_epoch`, `selection_monitor`, `selection_mode`, `selection_value`。
 
@@ -757,12 +792,9 @@ training:
   num_workers: 16
   pin_memory: true
   persistent_workers: true
-
-distribution:
-  soft_dtw_reference_samples: 64  # 降到 32 可加速，但精度略降
 ```
 
-Soft-DTW 是 O(n*m) 复杂度，`soft_dtw_reference_samples` 控制参考序列下采样长度。分布特征在每个 fold 开始前预计算并缓存，避免每个 batch 重复计算。
+分布特征在每个 fold 开始前预计算并缓存，避免每个 batch 重复计算。
 
 ## 测试
 

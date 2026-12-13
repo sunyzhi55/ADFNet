@@ -110,7 +110,6 @@ def test_attach_distribution_stats_per_subject(tmp_path: Path) -> None:
     refs = {
         sid: ReferenceDistribution.fit(
             dist, dist_type="gaussian", reference_sample_count=32,
-            enable_soft_dtw=False,
         )
         for sid, dist in dataset.calibration_distances.items()
     }

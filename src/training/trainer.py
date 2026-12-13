@@ -13,7 +13,7 @@ from data.dataset import ADFWindowDataset, collect_alert_distances
 from data.gaipat_dataset import GaipatWindowDataset, collect_gaipat_alert_distances
 from models.adfnet import ADFNet
 from models.distribution import GammaReference, ReferenceDistribution
-from training.losses import ADFNetLoss, get_grl_lambda, grl_lambda_schedule
+from training.losses import ADFNetLoss
 from training.metrics import binary_metrics
 
 
@@ -133,7 +133,9 @@ def selected_metrics_from_row(row: dict, monitor: str, mode: str) -> dict:
     return selected
 
 
-def resolve_device(name: str) -> torch.device:
+def resolve_device(name: str | torch.device) -> torch.device:
+    if isinstance(name, torch.device):
+        return name
     if name == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(name)
@@ -161,7 +163,6 @@ def build_gamma_reference(
     train_dataset,
     cfg: dict,
     seed: int,
-    enable_soft_dtw: bool = True,
     reference_distribution: str = "gamma",
     *,
     n_subjects_limit: int | None = None,
@@ -195,10 +196,7 @@ def build_gamma_reference(
         dist_type=reference_distribution,
         reference_sample_count=cfg["distribution"]["reference_samples"],
         eps=cfg["distribution"]["eps"],
-        soft_dtw_gamma=cfg["distribution"]["soft_dtw_gamma"],
-        soft_dtw_reference_samples=cfg["distribution"].get("soft_dtw_reference_samples", 64),
         seed=seed,
-        enable_soft_dtw=enable_soft_dtw,
         enable_mean_log_likelihood=enable_mean_log_likelihood,
         enable_wasserstein=enable_wasserstein,
     )
@@ -210,7 +208,6 @@ def fit_reference(
     seed: int,
     *,
     reference_distribution: str = "gamma",
-    enable_soft_dtw: bool = True,
     enable_mean_log_likelihood: bool = True,
     enable_wasserstein: bool = True,
 ) -> ReferenceDistribution:
@@ -219,10 +216,7 @@ def fit_reference(
         dist_type=reference_distribution,
         reference_sample_count=cfg["distribution"]["reference_samples"],
         eps=cfg["distribution"]["eps"],
-        soft_dtw_gamma=cfg["distribution"]["soft_dtw_gamma"],
-        soft_dtw_reference_samples=cfg["distribution"].get("soft_dtw_reference_samples", 64),
         seed=seed,
-        enable_soft_dtw=enable_soft_dtw,
         enable_mean_log_likelihood=enable_mean_log_likelihood,
         enable_wasserstein=enable_wasserstein,
     )
@@ -234,7 +228,6 @@ def build_subject_references(
     seed: int,
     *,
     reference_distribution: str = "gamma",
-    enable_soft_dtw: bool = True,
     enable_mean_log_likelihood: bool = True,
     enable_wasserstein: bool = True,
 ) -> dict[str, ReferenceDistribution]:
@@ -269,7 +262,6 @@ def build_subject_references(
             cfg,
             seed,
             reference_distribution=reference_distribution,
-            enable_soft_dtw=enable_soft_dtw,
             enable_mean_log_likelihood=enable_mean_log_likelihood,
             enable_wasserstein=enable_wasserstein,
         )
@@ -277,27 +269,12 @@ def build_subject_references(
     }
 
 
-def make_model(cfg: dict, n_subjects: int | None = None) -> ADFNet:
+def make_model(cfg: dict) -> ADFNet:
     model_cfg = dict(cfg["model"])
-    if n_subjects is not None:
-        model_cfg["n_subjects"] = n_subjects
     # 把 ablation 配置透传到 ADFNet
     if "ablation" in cfg:
         model_cfg["ablation"] = cfg["ablation"]
     return ADFNet(**model_cfg)
-
-
-def build_subject_mapping(train_dataset) -> dict[str, int]:
-    """从训练 fold 构造 subject_id -> 整数标签映射（按 id 排序，保证可复现）。"""
-    subjects = sorted({sample.subject_id for sample in train_dataset.samples})
-    return {sid: idx for idx, sid in enumerate(subjects)}
-
-
-def grl_cfg(cfg: dict) -> dict:
-    defaults = {"enabled": True, "max_lambda": 1.0, "warmup_epochs": 0,
-                "loss_weight": 1.0, "schedule_slope": 10.0}
-    defaults.update(cfg.get("grl", {}))
-    return defaults
 
 
 def run_epoch(
@@ -309,7 +286,6 @@ def run_epoch(
     device: torch.device,
     optimizer: torch.optim.Optimizer | None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None,
-    grl_lambda: float,
     dist_feature_window: int,
     threshold: float,
     grad_clip_norm: float | None = None,
@@ -318,17 +294,13 @@ def run_epoch(
     model.train(is_train)
     labels: list[float] = []
     probs: list[float] = []
-    subj_preds: list[int] = []
-    subj_targets: list[int] = []
     total_loss = 0.0
-    total_adv_ce = 0.0
     steps = 0
     pbar = tqdm(loader, desc=f"Epoch {epoch} [{'Train' if is_train else 'Val'}]", leave=False)
     for batch in pbar:
         use_non_blocking = device.type == "cuda"
         adf = batch["adf"].to(device, non_blocking=use_non_blocking)
         y = batch["label"].to(device, non_blocking=use_non_blocking)
-        subject_ids = batch["subject_label"].to(device, non_blocking=use_non_blocking)
         dist_stats = batch.get("dist_stats")
         if dist_stats is not None and dist_stats.numel() > 0:
             dist_stats = dist_stats.to(device, non_blocking=use_non_blocking)
@@ -340,9 +312,8 @@ def run_epoch(
                 dist_stats=dist_stats,
                 gamma_reference=gamma_reference,
                 dist_feature_window=dist_feature_window,
-                grl_lambda=grl_lambda,
             )
-            losses = criterion(outputs, y, subject_ids)
+            losses = criterion(outputs, y)
             if is_train:
                 if not torch.isfinite(losses["loss"]):
                     optimizer.zero_grad(set_to_none=True)
@@ -357,28 +328,14 @@ def run_epoch(
                 current_lr = optimizer.param_groups[0]['lr']
                 pbar.set_postfix({
                     "loss": f"{losses['loss'].item():.4f}",
-                    "adv": f"{float(losses['adv_ce']):.4f}",
-                    "λ": f"{grl_lambda:.3f}",
                     "LR": f"{current_lr:.6f}",
                 })
         if torch.isfinite(losses["loss"]):
             total_loss += float(losses["loss"].detach().cpu())
-            total_adv_ce += float(losses["adv_ce"].detach().cpu())
             steps += 1
         labels.extend(y.detach().cpu().numpy().reshape(-1).tolist())
         probs.extend(torch.sigmoid(outputs["vigilance_logit"]).detach().cpu().numpy().reshape(-1).tolist())
-        sid_arr = subject_ids.detach().cpu().numpy().reshape(-1)
-        valid = sid_arr >= 0
-        if valid.any():
-            pred = outputs["subject_logit"].argmax(dim=-1).detach().cpu().numpy().reshape(-1)
-            subj_preds.extend(pred[valid].tolist())
-            subj_targets.extend(sid_arr[valid].tolist())
     metrics = binary_metrics(labels, probs, threshold)
-    metrics["adv_ce"] = total_adv_ce / max(steps, 1)
-    metrics["subject_acc"] = (
-        float((np.asarray(subj_preds) == np.asarray(subj_targets)).mean())
-        if subj_preds else float("nan")
-    )
     return metrics, total_loss / max(steps, 1)
 
 
@@ -387,8 +344,6 @@ def train_fold(
     train_dataset,
     val_dataset,
     fold_name: str = "default",
-    lambda_schedule: str = "sigmoid",
-    include_val_subjects: bool = False,
 ) -> dict[str, float]:
     output_dir = Path(cfg["training"]["output_dir"]) / fold_name
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -406,12 +361,10 @@ def train_fold(
     n_dist_feats = (
         int(abl.get("enable_mean_log_likelihood", True))
         + int(abl.get("enable_wasserstein", True))
-        + int(abl.get("enable_soft_dtw", True))
     )
     if abl["enable_gamma"] and n_dist_feats > 0:
         dist_kwargs = dict(
             reference_distribution=abl.get("reference_distribution", "gamma"),
-            enable_soft_dtw=abl["enable_soft_dtw"],
             enable_mean_log_likelihood=abl.get("enable_mean_log_likelihood", True),
             enable_wasserstein=abl.get("enable_wasserstein", True),
         )
@@ -440,38 +393,8 @@ def train_fold(
                 subject_references, feature_window, dist_stats_mean, dist_stats_std,
             )
 
-    # ── GRL 对抗目标映射（仅当 GRL 启用时构建） ──
-    subject_mapping: dict[str, int] | None = None
-    if abl["enable_grl"]:
-        if include_val_subjects:
-            # 包含 val 被试：使 val_subject_acc 可计算（判别器输出维度覆盖所有被试）
-            all_subjects = sorted(
-                {s.subject_id for s in train_dataset.samples}
-                | {s.subject_id for s in val_dataset.samples}
-            )
-            subject_mapping = {sid: idx for idx, sid in enumerate(all_subjects)}
-        else:
-            subject_mapping = build_subject_mapping(train_dataset)
-        train_dataset.attach_subject_labels(subject_mapping)
-        val_dataset.attach_subject_labels(subject_mapping)
-        cfg["model"]["n_subjects"] = len(subject_mapping)
-    else:
-        # GRL 禁用时对抗项不生效，subject_mapping 保持 None
-        cfg["model"]["n_subjects"] = 1  # 占位，模型不会创建判别器
-
-    grl = grl_cfg(cfg)
-    # 消融：GRL 整体禁用时强制 λ=0 且 loss_weight=0
-    if not abl["enable_grl"]:
-        grl["enabled"] = False
-        grl["loss_weight"] = 0.0
-    # 消融：仅禁用梯度反转（保留判别器作为协作辅助分类器，λ 强制为 0）
-    elif not abl.get("enable_grl_reversal", True):
-        grl["enabled"] = False  # 使 lambda 调度跳过，始终为 0
-        # loss_weight 保持不变：判别器仍参与训练，但梯度不反转
-
-    n_subjects = len(subject_mapping) if subject_mapping else 1
-    model = make_model(cfg, n_subjects=n_subjects).to(device)
-    criterion = ADFNetLoss(loss_weight=grl["loss_weight"])
+    model = make_model(cfg).to(device)
+    criterion = ADFNetLoss()
     optimizer = get_optimizer(
         cfg["training"]["optimizer_name"],
         model.parameters(),
@@ -501,17 +424,6 @@ def train_fold(
     early_stopping = EarlyStopping(**cfg["training"].get("early_stopping", {}))
     best_epoch = BestEpochTracker(**result_selection_from_config(cfg))
     for epoch in range(cfg["training"]["epochs"]):
-        if grl["enabled"]:
-            lambd = get_grl_lambda(
-                lambda_schedule,
-                epoch,
-                cfg["training"]["epochs"],
-                max_lambda=grl["max_lambda"],
-                warmup_epochs=grl["warmup_epochs"],
-                slope=grl["schedule_slope"],
-            )
-        else:
-            lambd = 0.0
         train_metrics, train_loss = run_epoch(
             epoch,
             model,
@@ -521,7 +433,6 @@ def train_fold(
             device,
             optimizer,
             scheduler,
-            lambd,
             cfg["distribution"]["feature_window"],
             cfg["training"]["threshold"],
             cfg["training"].get("grad_clip_norm"),
@@ -535,14 +446,12 @@ def train_fold(
             device,
             None,
             None,
-            lambd,
             cfg["distribution"]["feature_window"],
             cfg["training"]["threshold"],
             None,
         )
         row = {
             "epoch": epoch + 1,
-            "grl_lambda": lambd,
             "train_loss": train_loss,
             "val_loss": val_loss,
             **{f"train_{k}": v for k, v in train_metrics.items()},
@@ -562,7 +471,6 @@ def train_fold(
             checkpoint: dict = {
                 "model": model.state_dict(),
                 "config": cfg,
-                "subject_mapping": subject_mapping,
             }
             if gamma_reference is not None:
                 checkpoint["gamma_reference"] = gamma_reference.to_checkpoint()
@@ -592,62 +500,105 @@ def train_fold(
 
 
 @torch.no_grad()
+def load_checkpoint_model(
+    cfg: dict,
+    checkpoint_path: str | Path,
+    device: str | torch.device | None = None,
+) -> tuple[ADFNet, torch.device, dict, dict]:
+    """加载 checkpoint 中的模型并切到 eval 模式。
+
+    Returns:
+        (model, device, saved_cfg, checkpoint)
+    """
+    device = resolve_device(device if device is not None else cfg["training"]["device"])
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    saved_cfg = checkpoint.get("config", cfg)
+    if "n_subjects" in (saved_cfg.get("model") or {}):
+        raise RuntimeError(
+            f"checkpoint {checkpoint_path} predates GRL removal (config.model.n_subjects). "
+            "Retrain the state model with the current architecture."
+        )
+    model = make_model(saved_cfg).to(device)
+    try:
+        model.load_state_dict(checkpoint["model"])
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"checkpoint {checkpoint_path} is incompatible with the current model "
+            "architecture (e.g., a pre-GRL-removal checkpoint). Retrain the state model."
+        ) from exc
+    model.eval()
+    return model, device, saved_cfg, checkpoint
+
+
+def attach_checkpoint_distribution(
+    cfg: dict,
+    dataset,
+    checkpoint: dict,
+    saved_cfg: dict,
+) -> ReferenceDistribution | None:
+    """把 checkpoint 中保存的参考分布/标准化参数恢复到 ``dataset``。
+
+    group-prior 模式返回全局参考分布（供前向时按需计算）；self-calibration
+    模式把逐被试参考直接写入 dataset 并返回 ``None``。
+    """
+    abl = get_ablation(saved_cfg)
+
+    n_dist_feats = (
+        int(abl.get("enable_mean_log_likelihood", True))
+        + int(abl.get("enable_wasserstein", True))
+    )
+    if not (abl["enable_gamma"] and n_dist_feats > 0):
+        return None
+
+    normalizer = checkpoint.get("dist_stats_normalizer", {})
+    stats_mean = normalizer.get("mean")
+    stats_std = normalizer.get("std")
+    feature_window = cfg["distribution"]["feature_window"]
+    if "subject_references" in checkpoint:
+        # self-calibration checkpoint：每个被试用自己保存的参考分布
+        subject_refs = {
+            sid: ReferenceDistribution.from_checkpoint(state, cfg)
+            for sid, state in checkpoint["subject_references"].items()
+        }
+        # checkpoint 未见过的被试（如全局 hold-out 测试被试）：现场用自己的标定帧拟合
+        calibration = getattr(dataset, "calibration_distances", {}) or {}
+        missing = {sample.subject_id for sample in dataset.samples} - set(subject_refs)
+        for sid in sorted(missing):
+            if sid not in calibration:
+                raise ValueError(
+                    f"subject '{sid}' has no saved reference and no calibration frames; "
+                    "build the evaluation dataset with self_calibration_fraction set"
+                )
+            subject_refs[sid] = fit_reference(
+                calibration[sid], cfg, cfg.get("seed", 42),
+                reference_distribution=abl.get("reference_distribution", "gamma"),
+                enable_mean_log_likelihood=abl.get("enable_mean_log_likelihood", True),
+                enable_wasserstein=abl.get("enable_wasserstein", True),
+            )
+        dataset.attach_distribution_stats_per_subject(
+            subject_refs, feature_window, stats_mean, stats_std,
+        )
+        return None
+
+    gamma_reference = ReferenceDistribution.from_checkpoint(
+        checkpoint["gamma_reference"], cfg,
+    )
+    dataset.attach_distribution_stats(
+        gamma_reference, feature_window, stats_mean, stats_std,
+    )
+    return gamma_reference
+
+
+@torch.no_grad()
 def evaluate_checkpoint(
     cfg: dict,
     dataset,
     checkpoint_path: str | Path,
 ) -> dict[str, float]:
-    device = resolve_device(cfg["training"]["device"])
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    saved_cfg = checkpoint.get("config", cfg)
-    model = make_model(saved_cfg).to(device)
-    model.load_state_dict(checkpoint["model"])
-
-    abl = get_ablation(saved_cfg)
-
-    # 重建分布参考（仅当分布分支启用且至少一个分布特征开启时）
-    gamma_reference: ReferenceDistribution | None = None
-    n_dist_feats = (
-        int(abl.get("enable_mean_log_likelihood", True))
-        + int(abl.get("enable_wasserstein", True))
-        + int(abl.get("enable_soft_dtw", True))
+    model, device, saved_cfg, checkpoint = load_checkpoint_model(cfg, checkpoint_path)
+    gamma_reference = attach_checkpoint_distribution(
+        cfg, dataset, checkpoint, saved_cfg,
     )
-    if abl["enable_gamma"] and n_dist_feats > 0:
-        normalizer = checkpoint.get("dist_stats_normalizer", {})
-        stats_mean = normalizer.get("mean")
-        stats_std = normalizer.get("std")
-        feature_window = cfg["distribution"]["feature_window"]
-        if "subject_references" in checkpoint:
-            # self-calibration checkpoint：每个被试用自己保存的参考分布
-            subject_refs = {
-                sid: ReferenceDistribution.from_checkpoint(state, cfg)
-                for sid, state in checkpoint["subject_references"].items()
-            }
-            # checkpoint 未见过的被试（如全局 hold-out 测试被试）：现场用自己的标定帧拟合
-            calibration = getattr(dataset, "calibration_distances", {}) or {}
-            missing = {sample.subject_id for sample in dataset.samples} - set(subject_refs)
-            for sid in sorted(missing):
-                if sid not in calibration:
-                    raise ValueError(
-                        f"subject '{sid}' has no saved reference and no calibration frames; "
-                        "build the evaluation dataset with self_calibration_fraction set"
-                    )
-                subject_refs[sid] = fit_reference(
-                    calibration[sid], cfg, cfg.get("seed", 42),
-                    reference_distribution=abl.get("reference_distribution", "gamma"),
-                    enable_soft_dtw=abl["enable_soft_dtw"],
-                    enable_mean_log_likelihood=abl.get("enable_mean_log_likelihood", True),
-                    enable_wasserstein=abl.get("enable_wasserstein", True),
-                )
-            dataset.attach_distribution_stats_per_subject(
-                subject_refs, feature_window, stats_mean, stats_std,
-            )
-        else:
-            gamma_state = checkpoint["gamma_reference"]
-            gamma_reference = ReferenceDistribution.from_checkpoint(gamma_state, cfg)
-            dataset.attach_distribution_stats(
-                gamma_reference, feature_window, stats_mean, stats_std,
-            )
 
     loader = DataLoader(dataset, batch_size=cfg["training"]["batch_size"], shuffle=False)
     labels: list[float] = []
@@ -664,7 +615,6 @@ def evaluate_checkpoint(
             dist_stats=dist_stats,
             gamma_reference=gamma_reference,
             dist_feature_window=cfg["distribution"]["feature_window"],
-            grl_lambda=0.0,
         )
         labels.extend(batch["label"].numpy().reshape(-1).tolist())
         probs.extend(torch.sigmoid(outputs["vigilance_logit"]).cpu().numpy().reshape(-1).tolist())

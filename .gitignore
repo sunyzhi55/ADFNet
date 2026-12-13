@@ -19,3 +19,5 @@ outputs
 paper
 linear_probe
 scripts/linear_probe_identity.py
+
+.claude

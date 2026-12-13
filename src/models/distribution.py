@@ -24,9 +24,6 @@ class ReferenceDistribution:
         reference_samples: np.ndarray,
         data_points: np.ndarray | None = None,
         eps: float = 1.0e-6,
-        soft_dtw_gamma: float = 1.0,
-        soft_dtw_reference_samples: int | None = 64,
-        enable_soft_dtw: bool = True,
         enable_mean_log_likelihood: bool = True,
         enable_wasserstein: bool = True,
     ) -> None:
@@ -41,12 +38,8 @@ class ReferenceDistribution:
             np.asarray(data_points, dtype=np.float32) if data_points is not None else None
         )
         self.eps = eps
-        self.soft_dtw_gamma = soft_dtw_gamma
-        self.soft_dtw_reference_samples = soft_dtw_reference_samples
-        self.enable_soft_dtw = enable_soft_dtw
         self.enable_mean_log_likelihood = enable_mean_log_likelihood
         self.enable_wasserstein = enable_wasserstein
-        self.soft_dtw_samples = self._make_soft_dtw_samples(self.reference_samples)
 
     # ── 工厂方法 ────────────────────────────────────────────
 
@@ -57,10 +50,7 @@ class ReferenceDistribution:
         dist_type: str = "gamma",
         reference_sample_count: int = 512,
         eps: float = 1.0e-6,
-        soft_dtw_gamma: float = 1.0,
-        soft_dtw_reference_samples: int | None = 64,
         seed: int = 42,
-        enable_soft_dtw: bool = True,
         enable_mean_log_likelihood: bool = True,
         enable_wasserstein: bool = True,
     ) -> "ReferenceDistribution":
@@ -130,9 +120,6 @@ class ReferenceDistribution:
             reference_samples=refs.astype(np.float32),
             data_points=clean.astype(np.float32) if dist_type == "kde" else None,
             eps=eps,
-            soft_dtw_gamma=soft_dtw_gamma,
-            soft_dtw_reference_samples=soft_dtw_reference_samples,
-            enable_soft_dtw=enable_soft_dtw,
             enable_mean_log_likelihood=enable_mean_log_likelihood,
             enable_wasserstein=enable_wasserstein,
         )
@@ -144,7 +131,6 @@ class ReferenceDistribution:
         return (
             int(self.enable_mean_log_likelihood)
             + int(self.enable_wasserstein)
-            + int(self.enable_soft_dtw)
         )
 
     # ── 向后兼容属性（旧代码访问 .shape/.loc/.scale） ──────
@@ -227,29 +213,11 @@ class ReferenceDistribution:
         if self.enable_wasserstein:
             values.append(float(wasserstein_distance(clean, self.reference_samples)))
 
-        # 3) Soft-DTW 距离
-        if self.enable_soft_dtw:
-            soft_dtw = soft_dtw_distance(
-                clean, self.soft_dtw_samples, gamma=self.soft_dtw_gamma,
-            )
-            values.append(soft_dtw)
-
         values_arr = np.nan_to_num(
             np.asarray(values, dtype=np.float64),
             nan=0.0, posinf=1.0e6, neginf=-1.0e6,
         )
         return values_arr.astype(np.float32).tolist()
-
-    def _make_soft_dtw_samples(self, samples: np.ndarray) -> np.ndarray:
-        samples = np.asarray(samples, dtype=np.float32)
-        if self.soft_dtw_reference_samples is None or self.soft_dtw_reference_samples <= 0:
-            return samples
-        if samples.size <= self.soft_dtw_reference_samples:
-            return samples
-        indices = np.linspace(
-            0, samples.size - 1, self.soft_dtw_reference_samples,
-        ).astype(np.int64)
-        return samples[indices]
 
     # ── 序列化 ──────────────────────────────────────────────
 
@@ -258,7 +226,6 @@ class ReferenceDistribution:
             "dist_type": self.dist_type,
             "params": self.params,
             "reference_samples": self.reference_samples,
-            "enable_soft_dtw": self.enable_soft_dtw,
             "enable_mean_log_likelihood": self.enable_mean_log_likelihood,
             "enable_wasserstein": self.enable_wasserstein,
         }
@@ -283,9 +250,6 @@ class ReferenceDistribution:
             reference_samples=state["reference_samples"],
             data_points=state.get("data_points"),
             eps=cfg["distribution"]["eps"],
-            soft_dtw_gamma=cfg["distribution"]["soft_dtw_gamma"],
-            soft_dtw_reference_samples=cfg["distribution"].get("soft_dtw_reference_samples", 64),
-            enable_soft_dtw=state.get("enable_soft_dtw", True),
             enable_mean_log_likelihood=state.get("enable_mean_log_likelihood", True),
             enable_wasserstein=state.get("enable_wasserstein", True),
         )
@@ -295,39 +259,10 @@ class ReferenceDistribution:
 GammaReference = ReferenceDistribution
 
 
-def soft_dtw_distance(x: np.ndarray, y: np.ndarray, gamma: float = 1.0) -> float:
-    x = np.asarray(x, dtype=np.float64)
-    y = np.asarray(y, dtype=np.float64)
-    x = x[np.isfinite(x)]
-    y = y[np.isfinite(y)]
-    if x.size == 0 or y.size == 0:
-        return 0.0
-    cost = (x[:, None] - y[None, :]) ** 2
-    r = np.full((len(x) + 1, len(y) + 1), np.inf, dtype=np.float64)
-    r[0, 0] = 0.0
-    gamma = max(float(gamma), 1.0e-6)
-    for i in range(1, len(x) + 1):
-        for j in range(1, len(y) + 1):
-            vals = np.array([r[i - 1, j], r[i, j - 1], r[i - 1, j - 1]])
-            softmin = stable_softmin(vals, gamma)
-            r[i, j] = cost[i - 1, j - 1] + softmin
-    value = r[-1, -1] / max(len(x), len(y))
-    return float(np.nan_to_num(value, nan=0.0, posinf=1.0e6, neginf=-1.0e6))
-
-
-def stable_softmin(vals: np.ndarray, gamma: float) -> float:
-    finite = vals[np.isfinite(vals)]
-    if finite.size == 0:
-        return np.inf
-    scaled = -finite / gamma
-    max_scaled = np.max(scaled)
-    return float(-gamma * (max_scaled + np.log(np.exp(scaled - max_scaled).sum())))
-
-
 class DistributionBranch(nn.Module):
     def __init__(
         self,
-        input_dim: int = 3,
+        input_dim: int = 2,
         hidden_dim: int = 32,
         out_dim: int = 16,
         dropout: float = 0.2,

@@ -8,8 +8,8 @@ ADFNet 推理时长基准测试
 归一化与测量方式。模型部分仅测试本项目的 ADFNet。
 
 ADFNet 推理路径（与 scripts/evaluate_checkpoint 一致）：
-    outputs = model(adf, dist_stats=dist_stats, grl_lambda=0.0)
-其中 dist_stats 为分布分支特征（Gamma 对数似然 + Wasserstein + Soft-DTW），
+    outputs = model(adf, dist_stats=dist_stats)
+其中 dist_stats 为分布分支特征（Gamma 对数似然 + Wasserstein），
 在真实推理中是预计算后传入的。本脚本默认测量「纯网络前向」耗时（dist_stats
 预计算，与对比基线测纯网络前向的口径一致）；如需把分布特征计算也计入单次
 推理成本，加 --include-dist-feats。
@@ -33,7 +33,7 @@ import numpy as np
 import torch
 
 # ---- 把 src/ 加入导入路径，复用项目内的模型与分布模块 ----
-PROJECT_ROOT = Path(__file__).parent
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = PROJECT_ROOT / "src"
 sys.path.insert(0, str(SRC_DIR))
 
@@ -52,20 +52,16 @@ FPS = 30  # 帧率
 # 与 configs/default.yaml 中 model 段一致的架构默认值（无 config 时回退使用）
 DEFAULT_MODEL_CFG = {
     "input_dim": 3,
-    "dist_feat_dim": 3,
     "dist_hidden_dim": 32,
     "dist_out_dim": 64,
     "mamba_dim": 128,
     "mamba_layers": 2,
     "fusion_dim": 192,
-    "n_subjects": 20,
     "dropout": 0.2,
 }
 DEFAULT_DIST_CFG = {
     "feature_window": 256,
     "reference_samples": 512,
-    "soft_dtw_reference_samples": 64,
-    "soft_dtw_gamma": 1.0,
     "eps": 1.0e-6,
 }
 
@@ -206,10 +202,7 @@ def build_gamma_reference(window_adf: np.ndarray, cfg=None, seed: int = 42):
         dist_type="gamma",
         reference_sample_count=dist_cfg.get("reference_samples", 512),
         eps=dist_cfg.get("eps", 1.0e-6),
-        soft_dtw_gamma=dist_cfg.get("soft_dtw_gamma", 1.0),
-        soft_dtw_reference_samples=dist_cfg.get("soft_dtw_reference_samples", 64),
         seed=seed,
-        enable_soft_dtw=True,
     )
 
 
@@ -301,7 +294,7 @@ def main():
     parser.add_argument("--per_sample_norm", action="store_true", default=True,
                         help="是否做 per-sample Min-Max 归一化")
     parser.add_argument("--include-dist-feats", action="store_true", default=False,
-                        help="把分布分支特征计算（Gamma/Wasserstein/Soft-DTW）也计入单次推理耗时")
+                        help="把分布分支特征计算（Gamma 对数似然/Wasserstein）也计入单次推理耗时")
     args = parser.parse_args()
 
     output_csv = Path(args.output) if args.output else OUTPUT_CSV
@@ -366,7 +359,6 @@ def main():
                 dist_stats=None,
                 gamma_reference=gamma_reference,
                 dist_feature_window=feature_window,
-                grl_lambda=0.0,
             )
         input_note = "(1,W,3)+dist"
     else:
@@ -375,7 +367,6 @@ def main():
             return m(
                 adf_tensor,
                 dist_stats=dist_stats_tensor,
-                grl_lambda=0.0,
             )
         input_note = "(1,W,3)"
 

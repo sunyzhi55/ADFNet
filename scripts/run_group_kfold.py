@@ -52,6 +52,8 @@ def _parse_ablation_arg(values: list[str] | None) -> dict:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run subject-wise GroupKFold training/evaluation for ADFNet")
     parser.add_argument("--config", default="configs/default.yaml")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Override config seed (useful for multi-seed runs)")
     parser.add_argument("--task-mode", choices=["all", "easy", "hard"], default=None)
     parser.add_argument("--n-splits", type=int, default=5)
     parser.add_argument("--max-folds", type=int, default=None)
@@ -120,6 +122,8 @@ def save_fold_metrics(rows: list[dict], output: Path) -> None:
 def main() -> None:
     args = parse_args()
     cfg = load_config(args.config)
+    if args.seed is not None:
+        cfg["seed"] = int(args.seed)
     set_seed(cfg["seed"])
 
     eval_mode = args.eval_mode

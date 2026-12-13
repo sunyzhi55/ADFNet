@@ -3,9 +3,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from models.distribution import DistributionBranch, GammaReference, ReferenceDistribution
-from models.grl import GradientReverseLayer
-from models.heads import SubjectDiscriminator, VigilanceHead
+from models.distribution import DistributionBranch, GammaReference
+from models.heads import VigilanceHead
 from models.mamba_encoder import (
     LSTMTemporalEncoder,
     MambaTemporalEncoder,
@@ -17,11 +16,8 @@ def _parse_ablation(ablation: dict | None) -> dict:
     """将 ablation 配置补全为带默认值的标准字典。"""
     defaults = {
         "enable_gamma": True,
-        "enable_grl": True,
-        "enable_grl_reversal": True,  # False 时保留判别器但禁用梯度反转（λ 强制为 0）
         "enable_diff": True,
         "enable_sliding_mean": True,
-        "enable_soft_dtw": True,
         "enable_mean_log_likelihood": True,  # 分布特征：平均对数似然
         "enable_wasserstein": True,          # 分布特征：Wasserstein 距离
         "enable_mamba": True,
@@ -42,13 +38,11 @@ class ADFNet(nn.Module):
     def __init__(
         self,
         input_dim: int = 3,
-        dist_feat_dim: int = 3,
         dist_hidden_dim: int = 32,
         dist_out_dim: int = 16,
         mamba_dim: int = 128,
         mamba_layers: int = 2,
         fusion_dim: int = 144,
-        n_subjects: int = 20,
         dropout: float = 0.2,
         ablation: dict | None = None,
     ) -> None:
@@ -57,11 +51,10 @@ class ADFNet(nn.Module):
         self.ablation = abl
 
         # ── 分布分支（Gamma 分布对齐流） ──
-        # 动态计算实际分布特征维度：三个特征各自可独立消融
+        # 动态计算实际分布特征维度：两个特征各自可独立消融
         n_dist_feats = (
             int(abl["enable_mean_log_likelihood"])
             + int(abl["enable_wasserstein"])
-            + int(abl["enable_soft_dtw"])
         )
         if abl["enable_gamma"] and n_dist_feats > 0:
             self.distribution_branch = DistributionBranch(
@@ -110,13 +103,7 @@ class ADFNet(nn.Module):
             raise ValueError("At least one branch (temporal or distribution) must be enabled")
         self._actual_fusion_dim = actual_fusion_dim
 
-        # ── GRL + 对抗判别器 ──
-        self.grl = GradientReverseLayer()
         self.vigilance_head = VigilanceHead(actual_fusion_dim, dropout)
-        if abl["enable_grl"]:
-            self.subject_discriminator = SubjectDiscriminator(actual_fusion_dim, n_subjects, dropout)
-        else:
-            self.subject_discriminator = None
 
     def forward(
         self,
@@ -124,7 +111,6 @@ class ADFNet(nn.Module):
         dist_stats: torch.Tensor | None = None,
         gamma_reference: GammaReference | None = None,
         dist_feature_window: int | None = None,
-        grl_lambda: float = 1.0,
     ) -> dict[str, torch.Tensor]:
         # ── 输入通道消融：被禁用的特征通道置零 ──
         if not self.ablation["enable_diff"] and adf.shape[-1] >= 2:
@@ -157,18 +143,8 @@ class ADFNet(nn.Module):
         fusion_feature = torch.cat(parts, dim=-1)
         vigilance_logit = self.vigilance_head(fusion_feature)
 
-        # ── GRL 对抗头 ──
-        if self.subject_discriminator is not None:
-            adv_feature = self.grl(fusion_feature, grl_lambda)
-            subject_logit = self.subject_discriminator(adv_feature)
-        else:
-            B = fusion_feature.shape[0]
-            subject_logit = fusion_feature.new_zeros(B, 1)
-            adv_feature = fusion_feature
-
         return {
             "vigilance_logit": vigilance_logit,
-            "subject_logit": subject_logit,
             "fusion_feature": fusion_feature,
             "dist_feature": dist_feature,
             "temp_feature": temp_feature,

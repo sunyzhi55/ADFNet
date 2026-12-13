@@ -73,13 +73,11 @@ window_size = cfg["data"]["window_size"]
 # 不传 ablation → 使用代码内的默认值（全部组件启用, temporal_encoder=mamba）
 model = ADFNet(
     input_dim=model_cfg["input_dim"],          # 3
-    dist_feat_dim=model_cfg["dist_feat_dim"],  # 3
     dist_hidden_dim=model_cfg["dist_hidden_dim"],  # 32
     dist_out_dim=model_cfg["dist_out_dim"],    # 64
     mamba_dim=model_cfg["mamba_dim"],          # 128
     mamba_layers=model_cfg["mamba_layers"],    # 2
     fusion_dim=model_cfg["fusion_dim"],        # 192（动态计算覆盖）
-    n_subjects=model_cfg["n_subjects"],        # 20
     dropout=model_cfg["dropout"],              # 0.2
 )
 model.eval()
@@ -92,7 +90,7 @@ model = model.to(device)
 B = 2
 T = window_size   # 256 frames
 adf = torch.randn(B, T, model_cfg["input_dim"], device=device)
-dist_stats = torch.randn(B, model_cfg["dist_feat_dim"], device=device)
+dist_stats = torch.randn(B, 2, device=device)
 
 # ── 7. 用 calflops 测量 ──────────────────────────────────────
 from calflops import calculate_flops
@@ -114,10 +112,9 @@ print(f"  Config: input_dim={model_cfg['input_dim']}, "
       f"mamba_dim={model_cfg['mamba_dim']}, "
       f"mamba_layers={model_cfg['mamba_layers']}")
 print(f"          dist_out_dim={model_cfg['dist_out_dim']}, "
-      f"dist_hidden_dim={model_cfg['dist_hidden_dim']}, "
-      f"n_subjects={model_cfg['n_subjects']}")
+      f"dist_hidden_dim={model_cfg['dist_hidden_dim']}")
 print(f"  Input:  adf({B}, {T}, {model_cfg['input_dim']}), "
-      f"dist_stats({B}, {model_cfg['dist_feat_dim']})")
+      f"dist_stats({B}, 2)")
 print("-" * 60)
 print(f"  FLOPs:  {flops}")
 print(f"  MACs:   {macs}")

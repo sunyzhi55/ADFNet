@@ -220,10 +220,10 @@ def main() -> None:
         # 注意：每被试序列少，AUC 噪声大，这是粗判
         if (not np.isnan(bbox_med) and bbox_med > 0.9) or (not np.isnan(pose_med) and pose_med > 0.9):
             print("→ alert/sleep 的 bbox/姿态系统性偏移 → [C] 高 AUC 很可能是录制条件混淆，"
-                  "不是纯疲劳表达。强烈建议确认录制条件；面部特征更不可当对抗目标。")
+                  "不是纯疲劳表达。强烈建议确认录制条件，必要时剔除受影响的序列。")
         else:
             print("→ bbox/姿态偏移不显著 → [C] 高 AUC 更可能来自真实疲劳表达（眼睑/微表情），"
-                  "但仍有时间自相关膨胀。面部特征仍不可当对抗目标（泄漏 label）。")
+                  "但仍有时间自相关膨胀；面部特征不宜单独作为跨被试判别依据。")
 
 
 if __name__ == "__main__":

@@ -115,7 +115,6 @@ class GaipatWindowSample:
     event_type: str
     path: Path
     dist_stats: np.ndarray | None = None
-    subject_label: int = -1
 
 
 # ── Dataset ─────────────────────────────────────────────────────
@@ -175,8 +174,8 @@ class GaipatWindowDataset(Dataset):
                 else torch.empty(0)
             ),
             "subject_id": s.subject_id,
-            "subject_label": torch.tensor([s.subject_label], dtype=torch.long),
             "task_type": s.event_type,
+            "path": str(s.path),
         }
 
     # ── 分布统计（与 ADFWindowDataset 接口一致） ──
@@ -189,8 +188,9 @@ class GaipatWindowDataset(Dataset):
         stats_std: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         if not self.samples:
-            mean = np.zeros(3, dtype=np.float32) if stats_mean is None else stats_mean.astype(np.float32)
-            std = np.ones(3, dtype=np.float32) if stats_std is None else stats_std.astype(np.float32)
+            feat_dim = int(getattr(gamma_reference, "feat_dim", 2))
+            mean = np.zeros(feat_dim, dtype=np.float32) if stats_mean is None else stats_mean.astype(np.float32)
+            std = np.ones(feat_dim, dtype=np.float32) if stats_std is None else stats_std.astype(np.float32)
             return mean, std
 
         adf = np.stack([s.adf for s in self.samples], axis=0)
@@ -211,25 +211,10 @@ class GaipatWindowDataset(Dataset):
                 event_type=s.event_type,
                 path=s.path,
                 dist_stats=stats[i].astype(np.float32),
-                subject_label=s.subject_label,
             )
             for i, s in enumerate(self.samples)
         ]
         return stats_mean.astype(np.float32), stats_std.astype(np.float32)
-
-    def attach_subject_labels(self, mapping: dict[str, int]) -> None:
-        self.samples = [
-            GaipatWindowSample(
-                adf=s.adf,
-                label=s.label,
-                subject_id=s.subject_id,
-                event_type=s.event_type,
-                path=s.path,
-                dist_stats=s.dist_stats,
-                subject_label=int(mapping.get(s.subject_id, -1)),
-            )
-            for s in self.samples
-        ]
 
 
 # ── 工具函数 ────────────────────────────────────────────────────

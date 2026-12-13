@@ -10,17 +10,17 @@
 #   bash scripts/run_all_ablations.sh [模式] [选项]
 #
 # 模式:
-#   all              全部 64 种组合 + LSTM/Transformer/Gaussian/KDE/LogNormal/Weibull/Rayleigh 替换 (默认)
-#   single <preset>  单个预设 (full/no_gamma/no_grl/no_group_prior/no_mll/no_wasserstein/...)
-#   combinations     仅 64 种组合
-#   dist_feats       分布特征消融 (full + 3单独 + 3两两 + 1全部 = 8 种配置)
-#   lstm             LSTM 替换 × 5 个其他开关的 32 种组合
-#   transformer      Transformer 替换 × 5 个其他开关的 32 种组合
-#   gaussian         Gaussian 替换 × 5 个其他开关的 32 种组合
-#   kde              KDE 替换 × 5 个其他开关的 32 种组合
-#   lognormal        LogNormal 替换 × 5 个其他开关的 32 种组合
-#   weibull          Weibull 替换 × 5 个其他开关的 32 种组合
-#   rayleigh         Rayleigh 替换 × 5 个其他开关的 32 种组合
+#   all              全部 16 种组合 + LSTM/Transformer/Gaussian/KDE/LogNormal/Weibull/Rayleigh 替换 (默认)
+#   single <preset>  单个预设 (full/no_gamma/no_group_prior/no_mll/no_wasserstein/...)
+#   combinations     仅 16 种组合
+#   dist_feats       分布特征消融 (full + 2 单独 + 1 全部 = 4 种配置)
+#   lstm             LSTM 替换 × 3 个其他开关的 8 种组合
+#   transformer      Transformer 替换 × 3 个其他开关的 8 种组合
+#   gaussian         Gaussian 替换 × 3 个其他开关的 8 种组合
+#   kde              KDE 替换 × 3 个其他开关的 8 种组合
+#   lognormal        LogNormal 替换 × 3 个其他开关的 8 种组合
+#   weibull          Weibull 替换 × 3 个其他开关的 8 种组合
+#   rayleigh         Rayleigh 替换 × 3 个其他开关的 8 种组合
 #   status           查看运行状态
 #
 # 选项:
@@ -36,10 +36,10 @@
 #   # 全部实验, 4 卡并行
 #   bash scripts/run_all_ablations.sh all --gpus "0 1 2 3"
 #
-#   # 只跑 no_grl, 仅 kfold + easy (快速验证)
-#   bash scripts/run_all_ablations.sh single no_grl --cv kfold --task easy
+#   # 只跑 no_gamma, 仅 kfold + easy (快速验证)
+#   bash scripts/run_all_ablations.sh single no_gamma --cv kfold --task easy
 #
-#   # 全部 64 组合, 每卡只跑 1 个 fold (冒烟测试)
+#   # 全部 16 组合, 每卡只跑 1 个 fold (冒烟测试)
 #   bash scripts/run_all_ablations.sh combinations --max-folds 1
 #
 #   # 查看进度
@@ -49,10 +49,10 @@
 #   CUDA_VISIBLE_DEVICES=0 nohup python scripts/run_loso.py \
 #     --config configs/default.yaml \
 #     --task-mode easy \
-#     --ablation enable_grl=false \
-#     --exp-name ablation_no_grl \
-#     --output-dir ./outputs/ablation/no_grl/loso_easy \
-#     > logs/no_grl_loso_easy.log 2>&1 &
+#     --ablation enable_gamma=false \
+#     --exp-name ablation_no_gamma \
+#     --output-dir ./outputs/ablation/no_gamma/loso_easy \
+#     > logs/no_gamma_loso_easy.log 2>&1 &
 #
 
 set -euo pipefail
@@ -135,17 +135,11 @@ MAX_JOBS=$((NUM_GPUS * MAX_PARALLEL_PER_GPU))
 declare -A PRESET_ARGS=(
     [full]=""
     [no_gamma]="enable_gamma=false"
-    [no_grl]="enable_grl=false"
-    [no_grl_reversal]="enable_grl_reversal=false"
     [no_diff]="enable_diff=false"
     [no_sliding_mean]="enable_sliding_mean=false"
-    [no_soft_dtw]="enable_soft_dtw=false"
     [no_mll]="enable_mean_log_likelihood=false"
     [no_wasserstein]="enable_wasserstein=false"
-    [no_mll_wasserstein]="enable_mean_log_likelihood=false enable_wasserstein=false"
-    [no_mll_softdtw]="enable_mean_log_likelihood=false enable_soft_dtw=false"
-    [no_wasserstein_softdtw]="enable_wasserstein=false enable_soft_dtw=false"
-    [no_dist_feats]="enable_mean_log_likelihood=false enable_wasserstein=false enable_soft_dtw=false"
+    [no_dist_feats]="enable_mean_log_likelihood=false enable_wasserstein=false"
     [no_mamba]="enable_mamba=false"
     [no_group_prior]="enable_group_prior=false"
     [gaussian]="reference_distribution=gaussian"
@@ -163,64 +157,52 @@ ts() { date '+%Y-%m-%d %H:%M:%S'; }
 
 log() { echo "[$(ts)] $*"; }
 
-# 生成 64 种组合: 输出 "ablation_args|label" 行
+# 生成 16 种组合: 输出 "ablation_args|label" 行
 generate_combinations() {
     for gamma in true false; do
-    for grl in true false; do
     for diff in true false; do
     for smean in true false; do
-    for sdtw in true false; do
     for mamba in true false; do
         local args=""
         local label=""
         [[ "$gamma" == "false" ]] && args+="enable_gamma=false " && label+="_noGamma"
-        [[ "$grl" == "false" ]]   && args+="enable_grl=false "   && label+="_noGRL"
         [[ "$diff" == "false" ]]  && args+="enable_diff=false "  && label+="_noDiff"
         [[ "$smean" == "false" ]] && args+="enable_sliding_mean=false " && label+="_noSMean"
-        [[ "$sdtw" == "false" ]]  && args+="enable_soft_dtw=false "     && label+="_noSDTW"
         [[ "$mamba" == "false" ]] && args+="enable_mamba=false " && label+="_noMamba"
         label="${label#_}"
         [[ -z "$label" ]] && label="full"
         echo "${args}|${label}"
-    done; done; done; done; done; done
+    done; done; done; done
 }
 
-# 生成替换实验: encoder_type × 5 个其他开关的 32 种组合
+# 生成替换实验: encoder_type × 3 个其他开关的 8 种组合
 generate_replacements() {
     local encoder="$1"
     for gamma in true false; do
-    for grl in true false; do
     for diff in true false; do
     for smean in true false; do
-    for sdtw in true false; do
         local args="temporal_encoder=$encoder "
         local label="${encoder}"
         [[ "$gamma" == "false" ]] && args+="enable_gamma=false " && label+="_noGamma"
-        [[ "$grl" == "false" ]]   && args+="enable_grl=false "   && label+="_noGRL"
         [[ "$diff" == "false" ]]  && args+="enable_diff=false "  && label+="_noDiff"
         [[ "$smean" == "false" ]] && args+="enable_sliding_mean=false " && label+="_noSMean"
-        [[ "$sdtw" == "false" ]]  && args+="enable_soft_dtw=false "     && label+="_noSDTW"
         echo "${args}|${label}"
-    done; done; done; done; done
+    done; done; done
 }
 
-# 生成分布替换实验: dist_type × 5 个其他开关的 32 种组合
+# 生成分布替换实验: dist_type × 3 个其他开关的 8 种组合
 generate_dist_replacements() {
     local dist_type="$1"
     for gamma in true false; do
-    for grl in true false; do
     for diff in true false; do
     for smean in true false; do
-    for sdtw in true false; do
         local args="reference_distribution=$dist_type "
         local label="${dist_type}"
         [[ "$gamma" == "false" ]] && args+="enable_gamma=false " && label+="_noGamma"
-        [[ "$grl" == "false" ]]   && args+="enable_grl=false "   && label+="_noGRL"
         [[ "$diff" == "false" ]]  && args+="enable_diff=false "  && label+="_noDiff"
         [[ "$smean" == "false" ]] && args+="enable_sliding_mean=false " && label+="_noSMean"
-        [[ "$sdtw" == "false" ]]  && args+="enable_soft_dtw=false "     && label+="_noSDTW"
         echo "${args}|${label}"
-    done; done; done; done; done
+    done; done; done
 }
 
 # 全局作业索引 (用于 GPU round-robin)
@@ -418,22 +400,18 @@ case "$MODE" in
         done < <(generate_combinations)
         ;;
     dist_feats)
-        # 分布特征消融: full + 3 单独 + 3 两两 + 1 全部 = 8 种配置
+        # 分布特征消融: full + 2 单独 + 1 全部 = 4 种配置
         JOB_ENTRIES+=("|full")
         JOB_ENTRIES+=("enable_mean_log_likelihood=false|no_mll")
         JOB_ENTRIES+=("enable_wasserstein=false|no_wasserstein")
-        JOB_ENTRIES+=("enable_soft_dtw=false|no_soft_dtw")
-        JOB_ENTRIES+=("enable_mean_log_likelihood=false enable_wasserstein=false|no_mll_wasserstein")
-        JOB_ENTRIES+=("enable_mean_log_likelihood=false enable_soft_dtw=false|no_mll_softdtw")
-        JOB_ENTRIES+=("enable_wasserstein=false enable_soft_dtw=false|no_wasserstein_softdtw")
-        JOB_ENTRIES+=("enable_mean_log_likelihood=false enable_wasserstein=false enable_soft_dtw=false|no_dist_feats")
+        JOB_ENTRIES+=("enable_mean_log_likelihood=false enable_wasserstein=false|no_dist_feats")
         ;;
     single)
         if [[ -z "$SINGLE_PRESET" ]]; then
             echo "错误: single 模式需要指定预设名"; exit 1
         fi
-        local_args="${PRESET_ARGS[$SINGLE_PRESET]:-}"
-        JOB_ENTRIES+=("${local_args}|${SINGLE_PRESET}")
+        single_args="${PRESET_ARGS[$SINGLE_PRESET]:-}"
+        JOB_ENTRIES+=("${single_args}|${SINGLE_PRESET}")
         ;;
     lstm)
         while IFS= read -r line; do

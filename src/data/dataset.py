@@ -21,7 +21,6 @@ class WindowSample:
     task_type: str
     path: Path
     dist_stats: np.ndarray | None = None
-    subject_label: int = -1  # GRL 对抗目标：train fold 内 subject_id->int，未知被试保持 -1
 
 
 class ADFWindowDataset(Dataset):
@@ -105,8 +104,8 @@ class ADFWindowDataset(Dataset):
             "landmarks": torch.from_numpy(sample.landmarks),
             "dist_stats": torch.from_numpy(sample.dist_stats) if sample.dist_stats is not None else torch.empty(0),
             "subject_id": sample.subject_id,
-            "subject_label": torch.tensor([sample.subject_label], dtype=torch.long),
             "task_type": sample.task_type,
+            "path": str(sample.path),
         }
 
     def attach_distribution_stats(
@@ -117,8 +116,9 @@ class ADFWindowDataset(Dataset):
         stats_std: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         if not self.samples:
-            mean = np.zeros(3, dtype=np.float32) if stats_mean is None else stats_mean.astype(np.float32)
-            std = np.ones(3, dtype=np.float32) if stats_std is None else stats_std.astype(np.float32)
+            feat_dim = int(getattr(gamma_reference, "feat_dim", 2))
+            mean = np.zeros(feat_dim, dtype=np.float32) if stats_mean is None else stats_mean.astype(np.float32)
+            std = np.ones(feat_dim, dtype=np.float32) if stats_std is None else stats_std.astype(np.float32)
             return mean, std
         adf = np.stack([sample.adf for sample in self.samples], axis=0)
         stats = gamma_reference.features_numpy(adf, feature_window=feature_window)
@@ -154,7 +154,7 @@ class ADFWindowDataset(Dataset):
         subject_refs: subject_id -> ReferenceDistribution。每个窗口用**其所属被试**
         的参考分布计算特征；标准化沿用全局 (train fold) mean/std，与主方法一致。
         """
-        feat_dim = next(iter(subject_refs.values())).feat_dim if subject_refs else 3
+        feat_dim = next(iter(subject_refs.values())).feat_dim if subject_refs else 2
         if not self.samples:
             mean = np.zeros(feat_dim, dtype=np.float32) if stats_mean is None else stats_mean.astype(np.float32)
             std = np.ones(feat_dim, dtype=np.float32) if stats_std is None else stats_std.astype(np.float32)
@@ -185,26 +185,6 @@ class ADFWindowDataset(Dataset):
             for idx, sample in enumerate(self.samples)
         ]
         return stats_mean.astype(np.float32), stats_std.astype(np.float32)
-
-    def attach_subject_labels(self, mapping: dict[str, int]) -> None:
-        """按 train fold 的 subject_id->int 映射，给每个窗口打上身份标签。
-
-        未知被试（验证集/留出被试）映射不到则保持 -1，由损失里的
-        CrossEntropyLoss(ignore_index=-1) 忽略，不参与对抗。
-        """
-        self.samples = [
-            WindowSample(
-                adf=sample.adf,
-                label=sample.label,
-                landmarks=sample.landmarks,
-                subject_id=sample.subject_id,
-                task_type=sample.task_type,
-                path=sample.path,
-                dist_stats=sample.dist_stats,
-                subject_label=int(mapping.get(sample.subject_id, -1)),
-            )
-            for sample in self.samples
-        ]
 
 
 def collect_alert_distances(

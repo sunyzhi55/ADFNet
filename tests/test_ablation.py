@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import importlib.util
-import itertools
 import sys
 from pathlib import Path
 
@@ -21,15 +20,14 @@ sys.path.insert(0, str(ROOT / "src"))
 HAS_MAMBA = importlib.util.find_spec("mamba_ssm") is not None
 
 # 小型模型参数（节省测试时间）
-SMALL_KW = dict(mamba_dim=16, mamba_layers=1, dist_out_dim=16, dist_hidden_dim=8, n_subjects=5)
+SMALL_KW = dict(mamba_dim=16, mamba_layers=1, dist_out_dim=16, dist_hidden_dim=8)
 
 
 def _make_inputs(batch=2, seq_len=8, feat_dim=3):
     adf = torch.randn(batch, seq_len, feat_dim)
-    dist_stats = torch.randn(batch, 3)
+    dist_stats = torch.randn(batch, 2)
     labels = torch.tensor([[0.0], [1.0]])
-    subject_ids = torch.tensor([0, 3], dtype=torch.long)
-    return adf, dist_stats, labels, subject_ids
+    return adf, dist_stats, labels
 
 
 # ══════════════════════════════════════════════════════════════
@@ -43,12 +41,12 @@ def test_backward_compatible_no_ablation():
     from training.losses import ADFNetLoss
 
     model = ADFNet(**SMALL_KW, fusion_dim=32)
-    adf, dist_stats, labels, subject_ids = _make_inputs()
-    outputs = model(adf, dist_stats=dist_stats, grl_lambda=0.5)
-    losses = ADFNetLoss()(outputs, labels, subject_ids)
+    adf, dist_stats, labels = _make_inputs()
+    outputs = model(adf, dist_stats=dist_stats)
+    losses = ADFNetLoss()(outputs, labels)
     losses["loss"].backward()
     assert outputs["vigilance_logit"].shape == (2, 1)
-    assert outputs["subject_logit"].shape == (2, 5)
+    assert outputs["dist_feature"].shape == (2, 16)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -56,11 +54,11 @@ def test_backward_compatible_no_ablation():
 # ══════════════════════════════════════════════════════════════
 
 SINGLE_ABLATIONS = [
-    ({"enable_gamma": False},       "no_gamma"),
-    ({"enable_grl": False},         "no_grl"),
-    ({"enable_diff": False},        "no_diff"),
-    ({"enable_sliding_mean": False},"no_sliding_mean"),
-    ({"enable_soft_dtw": False},    "no_soft_dtw"),
+    ({"enable_gamma": False},                "no_gamma"),
+    ({"enable_diff": False},                 "no_diff"),
+    ({"enable_sliding_mean": False},         "no_sliding_mean"),
+    ({"enable_mean_log_likelihood": False},  "no_mll"),
+    ({"enable_wasserstein": False},          "no_wasserstein"),
 ]
 
 
@@ -71,14 +69,20 @@ def test_single_ablation_forward_backward(abl, name):
     from training.losses import ADFNetLoss
 
     model = ADFNet(**SMALL_KW, fusion_dim=32, ablation=abl)
-    adf, dist_stats, labels, subject_ids = _make_inputs()
+    adf, _, labels = _make_inputs()
 
-    # 如果 gamma 禁用，dist_stats 不应被使用
-    ds = None if not abl.get("enable_gamma", True) else dist_stats
-    outputs = model(adf, dist_stats=ds, grl_lambda=0.5)
+    # dist_stats 维度随分布特征开关变化；gamma 禁用时不应传入
+    ds = None
+    if abl.get("enable_gamma", True):
+        n_feats = (
+            int(abl.get("enable_mean_log_likelihood", True))
+            + int(abl.get("enable_wasserstein", True))
+        )
+        ds = torch.randn(2, n_feats)
+    outputs = model(adf, dist_stats=ds)
 
     assert outputs["vigilance_logit"].shape == (2, 1)
-    losses = ADFNetLoss()(outputs, labels, subject_ids)
+    losses = ADFNetLoss()(outputs, labels)
     assert torch.isfinite(losses["loss"])
     losses["loss"].backward()
 
@@ -93,13 +97,13 @@ def test_no_mamba_distribution_only():
     from training.losses import ADFNetLoss
 
     model = ADFNet(**SMALL_KW, fusion_dim=32, ablation={"enable_mamba": False})
-    adf, dist_stats, labels, subject_ids = _make_inputs()
-    outputs = model(adf, dist_stats=dist_stats, grl_lambda=0.5)
+    adf, dist_stats, labels = _make_inputs()
+    outputs = model(adf, dist_stats=dist_stats)
 
     assert outputs["temp_feature"] is None
     assert outputs["dist_feature"] is not None
     assert outputs["vigilance_logit"].shape == (2, 1)
-    losses = ADFNetLoss()(outputs, labels, subject_ids)
+    losses = ADFNetLoss()(outputs, labels)
     losses["loss"].backward()
 
 
@@ -114,46 +118,52 @@ def test_temporal_encoder_replacement(enc_type):
 
     model = ADFNet(**SMALL_KW, fusion_dim=32,
                    ablation={"temporal_encoder": enc_type})
-    adf, dist_stats, labels, subject_ids = _make_inputs()
-    outputs = model(adf, dist_stats=dist_stats, grl_lambda=0.5)
+    adf, dist_stats, labels = _make_inputs()
+    outputs = model(adf, dist_stats=dist_stats)
 
     assert outputs["temp_feature"] is not None
     assert outputs["temp_feature"].shape == (2, SMALL_KW["mamba_dim"])
     assert outputs["vigilance_logit"].shape == (2, 1)
-    losses = ADFNetLoss()(outputs, labels, subject_ids)
+    losses = ADFNetLoss()(outputs, labels)
     losses["loss"].backward()
 
 
 # ══════════════════════════════════════════════════════════════
-# GRL 禁用时 subject_logit 行为
+# 分布特征维度随消融变化
 # ══════════════════════════════════════════════════════════════
 
-@pytest.mark.skipif(not HAS_MAMBA, reason="mamba-ssm 未安装")
-def test_no_grl_subject_discriminator_absent():
+@pytest.mark.parametrize(
+    ("abl", "expected_in_features"),
+    [
+        ({}, 2),
+        ({"enable_mean_log_likelihood": False}, 1),
+        ({"enable_wasserstein": False}, 1),
+    ],
+)
+def test_distribution_feature_dims(abl, expected_in_features):
     from models.adfnet import ADFNet
 
-    model = ADFNet(**SMALL_KW, fusion_dim=32, ablation={"enable_grl": False})
-    assert model.subject_discriminator is None
-
-    adf, dist_stats, labels, subject_ids = _make_inputs()
-    outputs = model(adf, dist_stats=dist_stats, grl_lambda=1.0)
-    # subject_logit 应为占位零张量
-    assert outputs["subject_logit"].shape[0] == 2
-
-
-# ══════════════════════════════════════════════════════════════
-# Soft-DTW 禁用时分布特征维度变化
-# ══════════════════════════════════════════════════════════════
-
-@pytest.mark.skipif(not HAS_MAMBA, reason="mamba-ssm 未安装")
-def test_no_soft_dtw_reduces_dist_feat_dim():
-    from models.adfnet import ADFNet
-
-    model = ADFNet(**SMALL_KW, fusion_dim=32, ablation={"enable_soft_dtw": False})
-    # 分布分支输入维度应为 2（原 3 - 1 soft_dtw）
+    model = ADFNet(
+        **SMALL_KW,
+        fusion_dim=32,
+        ablation={**abl, "enable_mamba": False},
+    )
     dist_branch = model.distribution_branch
+    assert dist_branch is not None
     first_linear = dist_branch.net[0]
-    assert first_linear.in_features == 2
+    assert first_linear.in_features == expected_in_features
+
+
+@pytest.mark.skipif(not HAS_MAMBA, reason="mamba-ssm 未安装")
+def test_all_distribution_features_disabled_removes_branch():
+    from models.adfnet import ADFNet
+
+    model = ADFNet(
+        **SMALL_KW,
+        fusion_dim=32,
+        ablation={"enable_mean_log_likelihood": False, "enable_wasserstein": False},
+    )
+    assert model.distribution_branch is None
 
 
 # ══════════════════════════════════════════════════════════════
@@ -173,7 +183,7 @@ def test_channel_ablation_zeros_disabled_channels():
     def hook(module, inp, out):
         captured["input"] = inp[0].detach().clone()
     handle = model.temporal_encoder.register_forward_hook(hook)
-    model(adf, dist_stats=torch.randn(2, 3), grl_lambda=0.0)
+    model(adf, dist_stats=torch.randn(2, 2))
     handle.remove()
     assert (captured["input"][..., 1] == 0).all()
     assert (captured["input"][..., 2] == 0).all()
@@ -188,13 +198,13 @@ def test_only_temporal_branch():
     from models.adfnet import ADFNet
     from training.losses import ADFNetLoss
 
-    abl = {"enable_gamma": False, "enable_grl": False}
+    abl = {"enable_gamma": False}
     model = ADFNet(**SMALL_KW, fusion_dim=32, ablation=abl)
-    adf, _, labels, subject_ids = _make_inputs()
-    outputs = model(adf, grl_lambda=0.0)
+    adf, _, labels = _make_inputs()
+    outputs = model(adf)
     assert outputs["dist_feature"] is None
     assert outputs["temp_feature"] is not None
-    losses = ADFNetLoss(loss_weight=0.0)(outputs, labels, subject_ids)
+    losses = ADFNetLoss()(outputs, labels)
     losses["loss"].backward()
 
 
@@ -211,10 +221,10 @@ def test_both_branchs_disabled_raises():
 # ══════════════════════════════════════════════════════════════
 
 COMBO_SAMPLES = [
-    {"enable_gamma": False, "enable_grl": False},
+    {"enable_gamma": False},
     {"enable_diff": False, "enable_sliding_mean": False},
-    {"enable_soft_dtw": False, "enable_gamma": False},
-    {"enable_grl": False, "enable_diff": False, "enable_sliding_mean": False},
+    {"enable_mean_log_likelihood": False, "enable_wasserstein": False},
+    {"enable_diff": False, "enable_sliding_mean": False, "enable_mamba": False},
 ]
 
 
@@ -225,41 +235,46 @@ def test_multi_component_ablation(abl):
     from training.losses import ADFNetLoss
 
     model = ADFNet(**SMALL_KW, fusion_dim=32, ablation=abl)
-    adf, dist_stats, labels, subject_ids = _make_inputs()
+    adf, dist_stats, labels = _make_inputs()
     ds = None if not abl.get("enable_gamma", True) else dist_stats
-    outputs = model(adf, dist_stats=ds, grl_lambda=0.5)
+    outputs = model(adf, dist_stats=ds)
 
     assert outputs["vigilance_logit"].shape == (2, 1)
-    lw = 0.0 if not abl.get("enable_grl", True) else 1.0
-    losses = ADFNetLoss(loss_weight=lw)(outputs, labels, subject_ids)
+    losses = ADFNetLoss()(outputs, labels)
     assert torch.isfinite(losses["loss"])
     losses["loss"].backward()
 
 
 # ══════════════════════════════════════════════════════════════
-# GammaReference enable_soft_dtw 特性
+# GammaReference 分布特征开关
 # ══════════════════════════════════════════════════════════════
 
-def test_gamma_reference_soft_dtw_toggle():
+def test_gamma_reference_feature_toggles():
     import numpy as np
     from models.distribution import GammaReference
 
     rng = np.random.default_rng(42)
     data = rng.gamma(2.0, 1.0, size=200).astype(np.float32)
 
-    gr_full = GammaReference.fit(data, reference_sample_count=64, enable_soft_dtw=True)
-    gr_no_dtw = GammaReference.fit(data, reference_sample_count=64, enable_soft_dtw=False)
+    gr_full = GammaReference.fit(data, reference_sample_count=64)
+    gr_no_mll = GammaReference.fit(
+        data, reference_sample_count=64, enable_mean_log_likelihood=False,
+    )
+    gr_no_wass = GammaReference.fit(
+        data, reference_sample_count=64, enable_wasserstein=False,
+    )
 
-    assert gr_full.feat_dim == 3
-    assert gr_no_dtw.feat_dim == 2
+    assert gr_full.feat_dim == 2
+    assert gr_no_mll.feat_dim == 1
+    assert gr_no_wass.feat_dim == 1
 
+    assert len(gr_full.window_features(data[:50])) == 2
+    assert len(gr_no_mll.window_features(data[:50])) == 1
+    assert len(gr_no_wass.window_features(data[:50])) == 1
+    # 保留的特征应与完整版一致（Wasserstein 在第 2 维）
     feats_full = gr_full.window_features(data[:50])
-    feats_no_dtw = gr_no_dtw.window_features(data[:50])
-    assert len(feats_full) == 3
-    assert len(feats_no_dtw) == 2
-    # 前两个特征（mean_log_likelihood, wasserstein）应一致
-    assert abs(feats_full[0] - feats_no_dtw[0]) < 1e-5
-    assert abs(feats_full[1] - feats_no_dtw[1]) < 1e-5
+    feats_no_mll = gr_no_mll.window_features(data[:50])
+    assert abs(feats_full[1] - feats_no_mll[0]) < 1e-5
 
 
 # ══════════════════════════════════════════════════════════════
@@ -271,16 +286,16 @@ def test_parse_ablation_defaults():
 
     defaults = _parse_ablation(None)
     assert defaults["enable_gamma"] is True
-    assert defaults["enable_grl"] is True
     assert defaults["enable_diff"] is True
     assert defaults["enable_sliding_mean"] is True
-    assert defaults["enable_soft_dtw"] is True
+    assert defaults["enable_mean_log_likelihood"] is True
+    assert defaults["enable_wasserstein"] is True
     assert defaults["enable_mamba"] is True
     assert defaults["temporal_encoder"] == "mamba"
 
-    partial = _parse_ablation({"enable_grl": False})
-    assert partial["enable_grl"] is False
-    assert partial["enable_gamma"] is True  # 未指定的保持默认
+    partial = _parse_ablation({"enable_gamma": False})
+    assert partial["enable_gamma"] is False
+    assert partial["enable_mamba"] is True  # 未指定的保持默认
 
 
 # ══════════════════════════════════════════════════════════════
@@ -313,14 +328,13 @@ def test_reference_distribution_fit_and_features(dist_type):
     ref = ReferenceDistribution.fit(
         data, dist_type=dist_type,
         reference_sample_count=64,
-        enable_soft_dtw=True,
     )
-    assert ref.feat_dim == 3
+    assert ref.feat_dim == 2
     assert ref.dist_type == dist_type
     assert ref.reference_samples.shape == (64,)
 
     feats = ref.window_features(data[:50])
-    assert len(feats) == 3
+    assert len(feats) == 2
     assert all(np.isfinite(f) for f in feats)
 
 
@@ -331,8 +345,7 @@ def test_reference_distribution_checkpoint_roundtrip():
 
     rng = np.random.default_rng(42)
     data = rng.gamma(2.0, 1.0, size=200).astype(np.float32)
-    cfg = {"distribution": {"eps": 1e-6, "soft_dtw_gamma": 1.0,
-                            "soft_dtw_reference_samples": 32}}
+    cfg = {"distribution": {"eps": 1e-6}}
 
     for dist_type in ["gamma", "gaussian", "lognormal", "kde"]:
         ref = ReferenceDistribution.fit(data, dist_type=dist_type,
@@ -360,10 +373,8 @@ def test_reference_distribution_backward_compat_old_checkpoint():
     old_state = {
         "shape": 2.0, "loc": 0.0, "scale": 1.0,
         "reference_samples": np.ones(32, dtype=np.float32),
-        "enable_soft_dtw": True,
     }
-    cfg = {"distribution": {"eps": 1e-6, "soft_dtw_gamma": 1.0,
-                            "soft_dtw_reference_samples": 16}}
+    cfg = {"distribution": {"eps": 1e-6}}
     ref = ReferenceDistribution.from_checkpoint(old_state, cfg)
     assert ref.dist_type == "gamma"
     assert ref.params["shape"] == 2.0
@@ -398,7 +409,6 @@ def test_lognormal_distribution_fit_params():
     ref = ReferenceDistribution.fit(
         data, dist_type="lognormal",
         reference_sample_count=128,
-        enable_soft_dtw=True,
     )
     assert ref.dist_type == "lognormal"
     assert "lognorm_s" in ref.params
@@ -410,7 +420,7 @@ def test_lognormal_distribution_fit_params():
 
     # 特征计算
     feats = ref.window_features(data[:50])
-    assert len(feats) == 3
+    assert len(feats) == 2
     assert all(np.isfinite(f) for f in feats)
 
 

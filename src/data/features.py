@@ -39,7 +39,7 @@ def compute_adf_features(
 ) -> np.ndarray:
     distances: list[float] = []
     for record in records:
-        deviation = record.get("deviation_px_before_calibrate")
+        deviation = record.get("deviation_px_after_calibrate")
         if deviation is not None:
             try:
                 distances.append(float(deviation))

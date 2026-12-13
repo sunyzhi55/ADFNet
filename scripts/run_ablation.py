@@ -4,23 +4,19 @@
 
 以 ``configs/default.yaml`` 为基线，系统性地禁用/替换各组件来衡量其贡献。
 
-消融维度（6 个二值开关 -> 2^6 = 64 种组合）::
+消融维度（4 个二值开关 -> 2^4 = 16 种组合）::
 
     enable_gamma        - Gamma 分布对齐流（DistributionBranch + GammaReference）
-    enable_grl          - GRL 梯度反转 + 身份对抗判别器
     enable_diff         - 一阶差分通道
     enable_sliding_mean - 滑动均值通道
-    enable_soft_dtw     - Soft-DTW 距离（分布特征 3->2）
     enable_mamba        - Mamba-MLA 时序编码器
 
-分布特征消融（验证三特征缺一不可，2^3 - 1 = 7 种组合）::
+分布特征消融（验证两特征缺一不可，2^2 - 1 = 3 种组合）::
 
     enable_mean_log_likelihood - 平均对数似然（参考分布下窗口概率密度）
     enable_wasserstein         - Wasserstein 距离（窗口与参考分布偏移）
-    enable_soft_dtw            - Soft-DTW 距离（可微时序对齐）
 
-    单独移除:  no_mll / no_wasserstein / no_soft_dtw
-    两两移除:  no_mll_wasserstein / no_mll_softdtw / no_wasserstein_softdtw
+    单独移除:  no_mll / no_wasserstein
     全部移除:  no_dist_feats（等价于 enable_gamma=False）
 
 独立消融（不参与组合遍历）::
@@ -59,8 +55,8 @@
     # 完整模型基线（kfold + loso, easy + hard）
     python scripts/run_ablation.py --preset full
 
-    # 单个消融：去掉 GRL
-    nohup python scripts/run_ablation.py --preset no_grl --cv loso --task-mode easy > result_no_grl_loso_easy.log & 
+    # 单个消融：去掉 Gamma 分布分支
+    nohup python scripts/run_ablation.py --preset no_gamma --cv loso --task-mode easy > result_no_gamma_loso_easy.log &
 
     # 分布特征消融：去掉平均对数似然
     nohup python scripts/run_ablation.py --preset no_mll --cv loso --task-mode easy > result_no_mll_loso_easy.log &
@@ -68,10 +64,7 @@
     # 分布特征消融：去掉 Wasserstein 距离
     nohup python scripts/run_ablation.py --preset no_wasserstein --cv loso --task-mode easy > result_no_wasserstein_loso_easy.log &
 
-    # 分布特征消融：仅保留 Soft-DTW（去掉 MLL + Wasserstein）
-    nohup python scripts/run_ablation.py --preset no_mll_wasserstein --cv loso --task-mode easy > result_no_mll_wasserstein_loso_easy.log &
-
-    # 分布特征消融：去掉全部三个分布特征
+    # 分布特征消融：去掉全部两个分布特征
     nohup python scripts/run_ablation.py --preset no_dist_feats --cv loso --task-mode easy > result_no_dist_feats_loso_easy.log &
 
     # w/o Group Prior（per-subject 自标定，标定源=每个 alert 视频前 10% 帧）
@@ -87,7 +80,7 @@
     python scripts/run_ablation.py --preset group_n5 --cv loso --task-mode easy --rep 1
     python scripts/run_ablation.py --preset group_n5 --cv loso --task-mode easy --rep 2
 
-    # 全部 64 种组合
+    # 全部 16 种组合
     python scripts/run_ablation.py --preset all_combinations
 
     # LSTM 替换（仅 kfold + easy）
@@ -132,13 +125,11 @@ EVAL_MODES = [EVAL_FATIGUE, EVAL_FATIGUE_TO_GAIPAT, EVAL_GAIPAT, EVAL_GAIPAT_TO_
 # 消融组件定义
 # ══════════════════════════════════════════════════════════════
 
-#: 参与组合遍历的 6 个二值开关
+#: 参与组合遍历的 4 个二值开关
 COMPONENTS = (
     "enable_gamma",
-    "enable_grl",
     "enable_diff",
     "enable_sliding_mean",
-    "enable_soft_dtw",
     "enable_mamba",
 )
 
@@ -148,11 +139,8 @@ PRESETS: dict[str, dict | None] = {
     "full": {},
     # ── 单独消融（每次只去掉一个组件）──
     "no_gamma":        {"enable_gamma": False},
-    "no_grl":          {"enable_grl": False},
-    "no_grl_reversal": {"enable_grl_reversal": False},  # 保留判别器，仅禁用梯度反转
     "no_diff":         {"enable_diff": False},
     "no_sliding_mean": {"enable_sliding_mean": False},
-    "no_soft_dtw":     {"enable_soft_dtw": False},
     "no_mll":          {"enable_mean_log_likelihood": False},  # 去掉平均对数似然
     "no_wasserstein":  {"enable_wasserstein": False},          # 去掉 Wasserstein 距离
     "no_mamba":        {"enable_mamba": False},
@@ -170,11 +158,8 @@ PRESETS: dict[str, dict | None] = {
     "group_n8":        {"group_prior_n_subjects": 8},
     "group_n10":       {"group_prior_n_subjects": 10},
     "group_n15":       {"group_prior_n_subjects": 15},
-    # ── 分布特征组合消融（验证三特征缺一不可）──
-    "no_mll_wasserstein":      {"enable_mean_log_likelihood": False, "enable_wasserstein": False},
-    "no_mll_softdtw":          {"enable_mean_log_likelihood": False, "enable_soft_dtw": False},
-    "no_wasserstein_softdtw":  {"enable_wasserstein": False, "enable_soft_dtw": False},
-    "no_dist_feats":           {"enable_mean_log_likelihood": False, "enable_wasserstein": False, "enable_soft_dtw": False},
+    # ── 分布特征组合消融（去掉全部两个特征，等价于关闭分布分支）──
+    "no_dist_feats":           {"enable_mean_log_likelihood": False, "enable_wasserstein": False},
     # ── 特殊 ──
     "all_combinations": None,
     "lstm":            {"temporal_encoder": "lstm"},
@@ -205,8 +190,6 @@ def ablation_label(overrides: dict) -> str:
         parts.append("no_mll")
     if "enable_wasserstein" in overrides and not overrides["enable_wasserstein"]:
         parts.append("no_wasserstein")
-    if "enable_grl_reversal" in overrides and not overrides["enable_grl_reversal"]:
-        parts.append("no_grl_reversal")
     if "enable_group_prior" in overrides and not overrides["enable_group_prior"]:
         frac = overrides.get("group_prior_fraction")
         if frac is not None:
@@ -237,7 +220,7 @@ def apply_overrides(cfg: dict, overrides: dict) -> dict:
 
 
 def generate_all_combinations() -> list[dict]:
-    """生成 2^6 = 64 种二值组合。"""
+    """生成 2^4 = 16 种二值组合。"""
     combos: list[dict] = []
     for bits in itertools.product([True, False], repeat=len(COMPONENTS)):
         combos.append(dict(zip(COMPONENTS, bits)))
