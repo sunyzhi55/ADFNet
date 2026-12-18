@@ -9,6 +9,7 @@ import torch
 from torch.utils.data import Dataset
 
 from data.features import average_landmarks, compute_adf_features
+from data.feature_families.common import recording_key
 from data.io import SequenceInfo, discover_sequences, filter_sequences_by_task, iter_jsonl
 
 
@@ -21,6 +22,10 @@ class WindowSample:
     task_type: str
     path: Path
     dist_stats: np.ndarray | None = None
+    state_label: int = 0
+    task_label: int = 0
+    window_idx: int = 0
+    window_start: int = 0
 
 
 class ADFWindowDataset(Dataset):
@@ -36,12 +41,15 @@ class ADFWindowDataset(Dataset):
         task_mode: str = "all",
         per_sample_norm: bool = False,
         self_calibration_fraction: float | None = None,
+        target: str = "state",
     ) -> None:
         if sequences is None:
             if root is None:
                 raise ValueError("root and sequences cannot both be None")
             sequences = discover_sequences(root)
         sequences = filter_sequences_by_task(list(sequences), task_mode)
+        if target not in ("state", "task"):
+            raise ValueError("target must be 'state' (alert/sleepy) or 'task' (easy/hard)")
         if window_size <= 0:
             raise ValueError("window_size must be positive")
         if stride <= 0:
@@ -75,17 +83,23 @@ class ADFWindowDataset(Dataset):
                 calibration.setdefault(info.subject_id, []).append(adf[:n_cal, 0].copy())
             # The range upper bound intentionally drops the trailing fragment
             # when a sequence length is not divisible by stride/window size.
-            for start in range(n_cal, len(records) - window_size + 1, stride):
+            for window_idx, start in enumerate(range(n_cal, len(records) - window_size + 1, stride)):
                 end = start + window_size
                 window_records = records[start:end]
+                state_label = int(info.label)
+                task_label = int(str(info.task_type).lower() == "hard")
                 self.samples.append(
                     WindowSample(
                         adf=adf[start:end].astype(np.float32),
-                        label=info.label,
+                        label=state_label if target == "state" else task_label,
                         landmarks=average_landmarks(window_records, landmark_dim),
                         subject_id=info.subject_id,
                         task_type=info.task_type,
                         path=info.path,
+                        state_label=state_label,
+                        task_label=task_label,
+                        window_idx=int(window_idx),
+                        window_start=int(start),
                     )
                 )
         self.calibration_distances: dict[str, np.ndarray] = {
@@ -101,12 +115,26 @@ class ADFWindowDataset(Dataset):
         return {
             "adf": torch.from_numpy(sample.adf),
             "label": torch.tensor([sample.label], dtype=torch.float32),
+            "state_label": torch.tensor([sample.state_label], dtype=torch.float32),
+            "task_label": torch.tensor([sample.task_label], dtype=torch.float32),
             "landmarks": torch.from_numpy(sample.landmarks),
             "dist_stats": torch.from_numpy(sample.dist_stats) if sample.dist_stats is not None else torch.empty(0),
             "subject_id": sample.subject_id,
             "task_type": sample.task_type,
             "path": str(sample.path),
+            "window_idx": int(sample.window_idx),
+            "window_start_frame": int(sample.window_start),
         }
+
+    def window_locator(self, index: int) -> tuple[str, int]:
+        """第 ``index`` 个窗口的 (录像键, 起始帧偏移)。"""
+        sample = self.samples[index]
+        key = recording_key(sample.subject_id, sample.task_type, sample.state_label)
+        return key, int(sample.window_start)
+
+    def raw_window(self, index: int) -> np.ndarray:
+        """第 ``index`` 个窗口的未缩放输入 ``[W, C]``。"""
+        return np.asarray(self.samples[index].adf, dtype=np.float32)
 
     def attach_distribution_stats(
         self,
@@ -129,15 +157,7 @@ class ADFWindowDataset(Dataset):
         stats_std = np.where(stats_std < 1.0e-6, 1.0, stats_std).astype(np.float32)
         stats = ((stats - stats_mean) / stats_std).astype(np.float32)
         self.samples = [
-            WindowSample(
-                adf=sample.adf,
-                label=sample.label,
-                landmarks=sample.landmarks,
-                subject_id=sample.subject_id,
-                task_type=sample.task_type,
-                path=sample.path,
-                dist_stats=stats[idx].astype(np.float32),
-            )
+            replace(sample, dist_stats=stats[idx].astype(np.float32))
             for idx, sample in enumerate(self.samples)
         ]
         return stats_mean.astype(np.float32), stats_std.astype(np.float32)
@@ -198,7 +218,7 @@ def collect_alert_distances(
     values = [
         sample.adf[:, 0]
         for sample in dataset.samples
-        if sample.label == 0 and (subjects is None or sample.subject_id in subjects)
+        if sample.state_label == 0 and (subjects is None or sample.subject_id in subjects)
     ]
     if not values:
         raise ValueError("No alert samples found in the training set; cannot fit Gamma reference")

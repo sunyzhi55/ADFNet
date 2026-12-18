@@ -351,6 +351,23 @@ def train_fold(
 
     abl = get_ablation(cfg)
 
+    # ── 输入通道数与通道标准化（特征表数据集）──
+    # 特征族数据集自带通道数；z-score 只在训练折上拟合，再传给验证集。
+    n_channels = getattr(train_dataset, "n_channels", None)
+    if n_channels:
+        cfg["model"]["input_dim"] = int(n_channels)
+    channel_scaler: dict | None = None
+    if hasattr(train_dataset, "fit_channel_scaler") and (cfg.get("data") or {}).get(
+        "channel_zscore", True
+    ):
+        scaler_mean, scaler_std = train_dataset.fit_channel_scaler()
+        if hasattr(val_dataset, "set_channel_scaler"):
+            val_dataset.set_channel_scaler(scaler_mean, scaler_std)
+        channel_scaler = {
+            "mean": np.asarray(scaler_mean, dtype=np.float32),
+            "std": np.asarray(scaler_std, dtype=np.float32),
+        }
+
     # ── 参考分布（仅当分布分支启用且至少一个分布特征开启时构建） ──
     # group prior 模式：单个群体参考分布；self-calibration 模式：每个被试一个参考分布
     gamma_reference: GammaReference | None = None
@@ -483,6 +500,8 @@ def train_fold(
                     "mean": dist_stats_mean,
                     "std": dist_stats_std,
                 }
+            if channel_scaler is not None:
+                checkpoint["channel_scaler"] = channel_scaler
             torch.save(checkpoint, output_dir / "best.pt")
         row["early_stop_monitor"] = early_stopping.monitor
         row["early_stop_best"] = early_stopping.best
@@ -589,33 +608,52 @@ def attach_checkpoint_distribution(
     return gamma_reference
 
 
+def attach_checkpoint_scaler(dataset, checkpoint: dict) -> None:
+    """把 checkpoint 中保存的训练折通道缩放器恢复到数据集（特征表数据集）。"""
+    scaler = checkpoint.get("channel_scaler")
+    if scaler and hasattr(dataset, "set_channel_scaler"):
+        dataset.set_channel_scaler(scaler["mean"], scaler["std"])
+
+
 @torch.no_grad()
 def evaluate_checkpoint(
     cfg: dict,
     dataset,
     checkpoint_path: str | Path,
+    device: str | torch.device | None = None,
 ) -> dict[str, float]:
-    model, device, saved_cfg, checkpoint = load_checkpoint_model(cfg, checkpoint_path)
+    model, resolved_device, saved_cfg, checkpoint = load_checkpoint_model(
+        cfg, checkpoint_path, device,
+    )
+    attach_checkpoint_scaler(dataset, checkpoint)
     gamma_reference = attach_checkpoint_distribution(
         cfg, dataset, checkpoint, saved_cfg,
     )
 
-    loader = DataLoader(dataset, batch_size=cfg["training"]["batch_size"], shuffle=False)
+    loader = DataLoader(
+        dataset, batch_size=int(saved_cfg["training"]["batch_size"]), shuffle=False,
+    )
     labels: list[float] = []
     probs: list[float] = []
     model.eval()
     for batch in tqdm(loader, leave=False):
         dist_stats = batch.get("dist_stats")
         if dist_stats is not None and dist_stats.numel() > 0:
-            dist_stats = dist_stats.to(device, non_blocking=device.type == "cuda")
+            dist_stats = dist_stats.to(
+                resolved_device, non_blocking=resolved_device.type == "cuda"
+            )
         else:
             dist_stats = None
         outputs = model(
-            batch["adf"].to(device, non_blocking=device.type == "cuda"),
+            batch["adf"].to(
+                resolved_device, non_blocking=resolved_device.type == "cuda"
+            ),
             dist_stats=dist_stats,
             gamma_reference=gamma_reference,
             dist_feature_window=cfg["distribution"]["feature_window"],
         )
         labels.extend(batch["label"].numpy().reshape(-1).tolist())
-        probs.extend(torch.sigmoid(outputs["vigilance_logit"]).cpu().numpy().reshape(-1).tolist())
+        probs.extend(
+            torch.sigmoid(outputs["vigilance_logit"]).cpu().numpy().reshape(-1).tolist()
+        )
     return binary_metrics(labels, probs, cfg["training"]["threshold"])

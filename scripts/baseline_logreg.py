@@ -193,7 +193,7 @@ def save_fold_metrics(rows: list[dict], output: Path) -> None:
 
 
 def build_folds(cfg: dict, sequences, cv: str, n_splits: int):
-    """与 run_ablation.py 完全一致的折构造逻辑，保证逐折可配对。"""
+    """与主实验完全一致的折构造逻辑，保证逐折可配对。"""
     split = cfg.get("split", {}) or {}
     if cv == "loso":
         return loso_folds(sequences)

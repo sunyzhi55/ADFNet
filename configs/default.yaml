@@ -10,6 +10,12 @@ data:
   landmark_dim: 10
   min_confidence: null
   per_sample_norm: false  # per-sample Min-Max normalization on raw drift → [0,1]
+  # ── 审计 / 多特征族实验（由 scripts/run_loso.py 的 CLI 写入，缺省值见 src/data/factory.py）──
+  # 不要在这里取消注释：旧脚本会把 data 段的全部键透传给 ADFWindowDataset。
+  # feature_family: null        # null = 原生 ADF；adf | gaze | face | ear | blink | migcn = 统一特征表
+  # feature_table_root: "./outputs/feature_tables"
+  # channel_zscore: true        # 特征表数据集：仅用训练折统计量做逐通道标准化
+  # target: "state"             # state = alert/sleepy；task = easy/hard（监督轴互换）
 
 gaipat:
   root: "/bigdisk/shenxy/4080_2/Dataset/gaipat/20260723_GAIPAT"

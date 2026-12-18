@@ -16,8 +16,9 @@ ablation_on_params_w_s.pdf
 bar.py
 radar.py
 outputs
+docs
 paper
 linear_probe
 scripts/linear_probe_identity.py
-
+__pycache__
 .claude

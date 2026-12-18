@@ -1,4 +1,4 @@
-"""录像级身份线性探针（recording-level identity probe）的核心工具。
+"""录像级身份线性探针（recording-level identity probe）的兼容入口。
 
 实验协议
 --------
@@ -11,8 +11,13 @@
    类别平衡、L2 正则化的逻辑回归（``C=1``，最多 3000 次迭代）；
 6. 以录像级身份准确率为指标，随机机会水平为 ``1 / n_subjects``。
 
-本模块只包含与模型无关的纯函数，便于单元测试；checkpoint 加载、特征
-提取和 LOSO 调度在 ``scripts/identity_probe.py`` 中。
+实现说明
+--------
+协议与探针的正式实现已迁移到模型无关的 ``audit`` 子包
+（``audit.protocols`` / ``audit.probes``）。本模块保留原有函数签名、
+返回键与报错信息，既有脚本（``scripts/identity_probe.py``）与测试无需改动；
+``evaluate_protocol`` 内部委托给 ``audit``。``average_recording_features``
+与 ``fit_probe`` 保留为旧管线的辅助函数，语义与 ``audit`` 中的对应实现一致。
 """
 
 from __future__ import annotations
@@ -25,6 +30,14 @@ import pandas as pd
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
+from audit.probes import ProbeSpec, run_recording_probe
+from audit.protocols import (
+    POOLED_PROTOCOLS,
+    POOLED_PROTOCOL_BY_NAME,
+    AxisProtocol,
+    split_protocol,
+)
+
 
 @dataclass(frozen=True)
 class ProbeProtocol:
@@ -36,11 +49,8 @@ class ProbeProtocol:
 
 
 #: 四种跨条件划分；两侧录像不同，但包含同一批训练侧被试。
-PROTOCOLS: tuple[ProbeProtocol, ...] = (
-    ProbeProtocol("alert_to_sleepy", "alert", "sleepy"),
-    ProbeProtocol("sleepy_to_alert", "sleepy", "alert"),
-    ProbeProtocol("easy_to_hard", "easy", "hard"),
-    ProbeProtocol("hard_to_easy", "hard", "easy"),
+PROTOCOLS: tuple[ProbeProtocol, ...] = tuple(
+    ProbeProtocol(p.name, p.train_condition, p.test_condition) for p in POOLED_PROTOCOLS
 )
 
 #: 条件名 -> 录像级 DataFrame 上的布尔掩码。
@@ -66,7 +76,7 @@ def average_recording_features(
         recording_ids: 每个窗口所属录像的路径/ID。
         subject_ids: 每个窗口所属被试 ID。
         task_types: 每个窗口所属任务类型（easy / hard）。
-        labels: 每个窗口的疲劳标签（0=alert, 1=sleepy）。
+        labels: 每个窗口所属的疲劳标签（0=alert, 1=sleepy）。
 
     Returns:
         DataFrame，列包括 ``recording_id``、``subject_id``、``task_type``、
@@ -158,6 +168,13 @@ def fit_probe(
     return scaler, clf
 
 
+def _as_axis_protocol(protocol: ProbeProtocol) -> AxisProtocol:
+    known = POOLED_PROTOCOL_BY_NAME.get(protocol.name)
+    if known is not None:
+        return known
+    return AxisProtocol(protocol.name, protocol.train_condition, protocol.test_condition)
+
+
 def evaluate_protocol(
     recording_df: pd.DataFrame,
     protocol: ProbeProtocol,
@@ -166,7 +183,8 @@ def evaluate_protocol(
     """按一种跨条件协议训练/测试身份探针，返回录像级准确率及规模统计。
 
     严格要求训练侧与测试侧包含**完全相同**的被试集合，且每个训练被试
-    至少有一条训练录像（否则该身份类无法被学习）。
+    至少有一条训练录像（否则该身份类无法被学习）；本入口进一步要求每侧
+    每人恰好 2 条录像（38 / 38），与旧版一致。
     """
     if recording_df.empty:
         raise ValueError("recording_df is empty")
@@ -175,51 +193,19 @@ def evaluate_protocol(
     if missing_cols:
         raise ValueError(f"recording_df missing columns: {sorted(missing_cols)}")
 
-    train_mask = CONDITIONS[protocol.train_condition](recording_df)
-    test_mask = CONDITIONS[protocol.test_condition](recording_df)
-    train_df = recording_df.loc[train_mask]
-    test_df = recording_df.loc[test_mask]
-
-    if train_df.empty or test_df.empty:
-        raise ValueError(
-            f"protocol '{protocol.name}' has empty split: "
-            f"train={len(train_df)}, test={len(test_df)}"
-        )
-
-    train_subjects = set(train_df["subject_id"].astype(str))
-    test_subjects = set(test_df["subject_id"].astype(str))
-    if train_subjects != test_subjects:
-        raise ValueError(
-            f"protocol '{protocol.name}' requires the same participants on both sides; "
-            f"train-only={sorted(train_subjects - test_subjects)}, "
-            f"test-only={sorted(test_subjects - train_subjects)}"
-        )
-
-    train_labels = train_df["subject_id"].astype(str).to_numpy()
-    test_labels = test_df["subject_id"].astype(str).to_numpy()
-    class_counts = pd.Series(train_labels).value_counts()
-    missing_classes = sorted(train_subjects - set(class_counts.index))
-    if missing_classes:
-        raise ValueError(
-            f"protocol '{protocol.name}' has no training recordings for: {missing_classes}"
-        )
-    n_classes = len(train_subjects)
-    if n_classes < 2:
-        raise ValueError(
-            f"protocol '{protocol.name}' needs at least 2 identities; got {n_classes}"
-        )
-    expected_per_side = 2 * n_classes
-    if len(train_df) != expected_per_side or len(test_df) != expected_per_side:
-        raise ValueError(
-            f"protocol '{protocol.name}' expects 2 recordings per subject on each side "
-            f"({expected_per_side} total); got train={len(train_df)}, test={len(test_df)}"
-        )
-
-    x_train = np.stack(train_df["feature"].to_numpy(), axis=0)
-    x_test = np.stack(test_df["feature"].to_numpy(), axis=0)
-    scaler, clf = fit_probe(x_train, train_labels, seed=seed)
-    predictions = clf.predict(scaler.transform(np.asarray(x_test, dtype=np.float64)))
-    accuracy = float(np.mean(predictions == test_labels))
+    axis_protocol = _as_axis_protocol(protocol)
+    train_df, test_df = split_protocol(
+        recording_df, axis_protocol, expected_per_subject=2,
+    )
+    result = run_recording_probe(
+        train_df,
+        test_df,
+        ProbeSpec(seed=int(seed)),
+        protocol=protocol.name,
+        axis=axis_protocol.axis,
+        seed=int(seed),
+    )
+    class_counts = train_df["subject_id"].astype(str).value_counts()
 
     return {
         "protocol": protocol.name,
@@ -227,10 +213,10 @@ def evaluate_protocol(
         "test_condition": protocol.test_condition,
         "n_train_recordings": int(len(train_df)),
         "n_test_recordings": int(len(test_df)),
-        "n_train_subjects": int(n_classes),
-        "n_test_subjects": int(len(test_subjects)),
-        "n_classes": int(n_classes),
+        "n_train_subjects": int(result["n_classes"]),
+        "n_test_subjects": int(test_df["subject_id"].astype(str).nunique()),
+        "n_classes": int(result["n_classes"]),
         "min_train_recordings_per_class": int(class_counts.min()),
-        "chance_accuracy": float(1.0 / n_classes),
-        "accuracy": accuracy,
+        "chance_accuracy": float(result["chance"]),
+        "accuracy": float(result["accuracy"]),
     }
