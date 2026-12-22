@@ -6,10 +6,18 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-import yaml
+try:
+    import yaml
+except ImportError:  # PyYAML is optional for the new bench suite
+    yaml = None
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
+    if yaml is None:
+        raise ImportError(
+            "PyYAML is required to load legacy YAML configs; install pyyaml "
+            "or use the new `python -m bench.cli` suite (no YAML dependency)."
+        )
     with Path(path).open("r", encoding="utf-8") as handle:
         return yaml.safe_load(handle)
 

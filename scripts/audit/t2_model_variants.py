@@ -22,7 +22,7 @@
 运行::
 
     python scripts/audit/t2_model_variants.py --cache-root outputs/probe_cache_variants \
-        --variants adf_tf_seed42 gauss_seed42 selfcal_seed42 \
+        --variants adf_tf_seed42 gauss_seed42 \
         --reference-cache outputs/probe_cache --seeds 42 \
         --out outputs/probe_audit/model_variants
 """

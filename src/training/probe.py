@@ -158,7 +158,6 @@ def fit_probe(
     x_scaled = scaler.fit_transform(x_train)
     clf = LogisticRegression(
         C=1.0,
-        penalty="l2",
         solver="lbfgs",
         max_iter=3000,
         class_weight="balanced",

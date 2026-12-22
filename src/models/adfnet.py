@@ -21,11 +21,6 @@ def _parse_ablation(ablation: dict | None) -> dict:
         "enable_mean_log_likelihood": True,  # 分布特征：平均对数似然
         "enable_wasserstein": True,          # 分布特征：Wasserstein 距离
         "enable_mamba": True,
-        "enable_group_prior": True,       # True: 群体先验（训练集 alert 数据拟合参考分布）
-                                          # False: per-subject 自标定（每人用自己 alert 视频前 B 帧）
-        "group_prior_fraction": 0.1,      # 自标定模式：每个 alert 视频前 N% 帧作标定源（帧级切分，标定帧不进窗口）
-        "group_prior_n_subjects": None,   # 群体先验模式：仅随机抽 N 个训练被试的 alert 数据拟合；None=全部
-        "group_prior_rep": 0,             # 抽样重复编号（改变抽样种子，用于多次随机抽样取均值）
         "temporal_encoder": "mamba",  # mamba | lstm | transformer
         "reference_distribution": "gamma",  # gamma | gaussian | lognormal | weibull | rayleigh | kde
     }
@@ -35,6 +30,14 @@ def _parse_ablation(ablation: dict | None) -> dict:
 
 
 class ADFNet(nn.Module):
+    """ADFNet：Gamma 分布分支 + 时序编码器 + vigilance 分类头。
+
+    ``rep_dim`` 为 ``None`` 时保持旧接口（``vigilance_head`` 直接接收
+    ``fusion_feature``，state_dict 不新增任何参数）；设为正整数时在
+    ``fusion_feature`` 后加一层投影 ``Linear -> LayerNorm -> GELU -> Dropout``，
+    ``vigilance_head`` 改接收投影后的 ``representation``。
+    """
+
     def __init__(
         self,
         input_dim: int = 3,
@@ -45,9 +48,20 @@ class ADFNet(nn.Module):
         fusion_dim: int = 144,
         dropout: float = 0.2,
         ablation: dict | None = None,
+        rep_dim: int | None = None,
+        temporal_encoder: str | None = None,
     ) -> None:
         super().__init__()
         abl = _parse_ablation(ablation)
+        # 可选快捷参数：等价于 ablation={"temporal_encoder": ...}，显式参数优先。
+        if temporal_encoder is not None:
+            enc_type = str(temporal_encoder).strip().lower()
+            if enc_type not in ("mamba", "lstm", "transformer"):
+                raise ValueError(
+                    "temporal_encoder must be one of 'mamba', 'lstm', 'transformer'; "
+                    f"got {temporal_encoder!r}"
+                )
+            abl["temporal_encoder"] = enc_type
         self.ablation = abl
 
         # ── 分布分支（Gamma 分布对齐流） ──
@@ -70,7 +84,7 @@ class ADFNet(nn.Module):
 
         # ── 时序分支（Mamba-MLA / LSTM / Transformer） ──
         if abl["enable_mamba"]:
-            enc_type = abl.get("temporal_encoder", "mamba")
+            enc_type = str(abl.get("temporal_encoder", "mamba")).strip().lower()
             if enc_type == "lstm":
                 self.temporal_encoder = LSTMTemporalEncoder(
                     input_dim=input_dim,
@@ -103,7 +117,25 @@ class ADFNet(nn.Module):
             raise ValueError("At least one branch (temporal or distribution) must be enabled")
         self._actual_fusion_dim = actual_fusion_dim
 
-        self.vigilance_head = VigilanceHead(actual_fusion_dim, dropout)
+        # ── 可选统一表示投影（bench 实验套件要求 64 维表示） ──
+        # rep_dim=None 时不注册任何子模块/参数，旧 checkpoint 的 state_dict 完全不变。
+        if rep_dim is not None:
+            rep_dim = int(rep_dim)
+            if rep_dim <= 0:
+                raise ValueError(f"rep_dim must be a positive integer or None; got {rep_dim}")
+            self.representation_proj: nn.Sequential | None = nn.Sequential(
+                nn.Linear(actual_fusion_dim, rep_dim),
+                nn.LayerNorm(rep_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            )
+            head_in_dim = rep_dim
+        else:
+            self.representation_proj = None
+            head_in_dim = actual_fusion_dim
+        self.rep_dim = rep_dim
+
+        self.vigilance_head = VigilanceHead(head_in_dim, dropout)
 
     def forward(
         self,
@@ -141,11 +173,17 @@ class ADFNet(nn.Module):
             dist_feature = None
 
         fusion_feature = torch.cat(parts, dim=-1)
-        vigilance_logit = self.vigilance_head(fusion_feature)
+        if self.representation_proj is not None:
+            representation = self.representation_proj(fusion_feature)
+        else:
+            # 旧接口：没有投影，representation 与 fusion_feature 是同一个张量。
+            representation = fusion_feature
+        vigilance_logit = self.vigilance_head(representation)
 
         return {
             "vigilance_logit": vigilance_logit,
             "fusion_feature": fusion_feature,
             "dist_feature": dist_feature,
             "temp_feature": temp_feature,
+            "representation": representation,
         }

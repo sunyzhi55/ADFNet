@@ -94,10 +94,9 @@ def make_classifier(spec: ProbeSpec, seed: int):
     from sklearn.svm import SVC
 
     if spec.kind == "logreg":
-        return LogisticRegression(
-            C=spec.C,
-            penalty="l2",
-            solver="lbfgs",
+            return LogisticRegression(
+                C=spec.C,
+                solver="lbfgs",
             max_iter=3000,
             class_weight=spec.class_weight,
             random_state=seed,

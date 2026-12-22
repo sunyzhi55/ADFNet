@@ -1,289 +1,191 @@
-# ADFNet：任务锚定行为表征与跨对象身份审计（ICML 2027）
+# ADFNet：面向任务目标偏差的跨被试疲劳/警觉状态识别与身份探针基准
 
-本仓库包含两部分工作：
+FatigueGuard 统一实验套件（ICML 2027）的 ADFNet 项目。项目同时承载：
 
-1. **ADFNet 模型**：以“注视点—任务目标距离”（Attention Deviation Flow, ADF）为输入，用 Gamma 分布对齐 + Mamba-MLA 时序编码做跨被试疲劳/警觉状态识别；
-2. **跨条件身份审计**：用冻结表征上的后置身份探针，检验行为表征中身份信息的可解码性沿条件轴（任务难度、疲劳/警觉状态）的差异与边界。
+1. **ADFNet 完整模型**（`adfnet`）：以“注视点–任务目标偏差”及其差分/局部均值为输入，
+   用 **Gamma 分布对齐分支 + Mamba-MLA 时序编码器** 做跨被试疲劳/警觉状态识别；
+2. **ADFNet-T 时序主干**（`adfnet_t`）：去掉 Gamma 分支的同一时序编码器，用于 8 个特征族上的
+   特征对比与特征身份探针；
+3. **统一基准流程**：8 个逐帧特征族 × 嵌套 LOSO 状态识别（ADFNet 与 7 个对比模型）、
+   16 个身份探针协议、同录像对照与合成验证。所有配置集中在 [`shell/config.sh`](shell/config.sh)，
+   所有输出由 `bench/` 代码生成，可一键复现。
 
-实验设计与判定分支见仓库上一级的 `ICML-2027-改投计划-v2.md`；结果记录模板与主张讨论见 [`docs/ANALYSIS.md`](docs/ANALYSIS.md)。整套流程只依赖本次运行按 `shell/config.sh` 中的新随机种子产生的结果，不依赖任何旧输出。
+完整实验协议、指标与字段见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md)；shell 用法见
+[`shell/README.md`](shell/README.md)；设计规范见 [`docs/EXPERIMENT_SUITE_SPEC.md`](docs/EXPERIMENT_SUITE_SPEC.md)。
 
----
+> 旧的 `scripts/`、`configs/` 与旧版文档是历史参考，不在新主流程中；新流程只依赖 `bench/` + `shell/`。
+> 旧输出不被读取或复用。
 
-## 1. 数据与特征
+## 快速开始
 
-### 1.1 数据集
+```bash
+cd ADFNet
 
-FatigueGuard（私有）：20 名被试 × {easy, hard} × {alert, sleepy}，共 80 条录像。每条录像的 jsonl 逐帧记录包括：
+# 1) 主实验：features → train-state → probe → aggregate
+nohup bash shell/run_main.sh > result_20261220_ADFNet.out &
 
-- `deviation_px_before_calibrate` / `deviation_px_after_calibrate`：校准前后的注视-目标偏差；
-- `gaze_screen_tf_calibrate_xy_px`、`target_xy_px`、`target_centers_xy_px`：校准后注视点与目标坐标；
-- `facial_landmark_35`、`RetinaFace_landmarks`、`face_detection_bbox`、`pitch_yaw_rad`：人脸几何；
-- `confidence`、`gaze_xyz`、`frame_idx` 等。
+# 2) 补充实验：supple → aggregate-supple（须先完成主实验）
+bash shell/run_supple.sh
 
-数据根目录在 `configs/default.yaml` 的 `data.root`（服务器路径
-`/bigdisk/shenxy/4080_2/Dataset/l2cs_tf_preprocess/20260826_after_tf_calibrate`）。
-另有 GAIPAT 公开数据集的读取代码，用于旧版跨数据集实验；当前核心主张实验**不使用** GAIPAT。
-
-### 1.2 统一特征表
-
-`scripts/build_feature_tables.py` 把每条录像变成逐帧数组 `[n_frames, C]` 并记录原始帧号 `frame_idx`。五个特征族对齐到同一条帧轴（jsonl 行序），窗口统一为 256 帧、步长 128：
-
-| 族 | 通道数 | 内容 | 来源 |
-|---|---|---|---|
-| `adf` | 3 | 注视-目标偏差、差分、16 帧滑动均值；与主模型输入逐位一致 | jsonl |
-| `gaze` | 5 | 校准后注视点的 vx、vy、速度大小、加速度、方向余弦；不含任务目标信息 | jsonl |
-| `face` | 73 | 按人脸框归一化的 35 点关键点（70 维）+ pitch、yaw + 缺失指示 | jsonl |
-| `ear` | 8 | EAR 的 db4 三层小波包能量，`log10(1+x)` | `Data/Datapreprocess_mdfg_*` |
-| `blink` | 5（整批原始事件为 7） | 眨眼事件按 0.5 s 分箱：起始数、闭眼占比、平均时长、平均闭眼 EAR、距上次眨眼秒数 | `Early-Drowsiness-Detection/artifacts/blink_events` |
-
-说明：原仓库里的 blink 事件文件已被 per-individual z-score 原地覆盖；整批事件文件都是原始值时才启用第 6/7 通道（幅度、速度），否则全部用 5 通道。同一族内通道数不一致时 `validate_feature_tables.py` 会失败。
-
----
-
-## 2. 模型与审计对象
-
-- **ADFNet**（`src/models/`）：时序分支（Mamba-MLA，2 层，d=128）+ 分布分支（Gamma 参考分布特征：平均似然、Wasserstein 距离）+ `VigilanceHead`，融合维度 192。清洗版不含 GRL 与 Soft-DTW。
-- **审计对象**：冻结的 ADFNet 融合表征 `fusion_feature`（以及时序分支 `temp_feature`、分布分支 `dist_feature`、分布分支输入 `dist_stats`）。
-- **同一分类器**：做“同一分类器 × 多特征族”对比时，使用 ADFNet 时序分支 + `VigilanceHead`（`--ablation enable_gamma=false`），只改输入通道数；输入在训练折内做逐通道 z-score。
-- **字段约定**：标签 0=alert、1=sleepy；任务 easy/hard；录像键 `<被试>_<任务>_<状态>`（如 `01_easy_alert`）。
-
----
-
-## 3. 实验清单（验证核心主张）
-
-核心问题：行为表征中的跨对象身份可解码性是否分维度、有边界；它是信息缺失、条件位移遮蔽、探针能力不足，还是监督轴效应。
-
-| 编号 | 要回答的问题 | 脚本 | 主要输入 | 主要输出 | 判定要点 |
-|---|---|---|---|---|---|
-| T1.1 同条件上界 | 同录像内身份可分性、探针检出能力 | `scripts/audit/t1_same_condition.py` | `probe_cache` | `probe_audit/same_condition/` | 四单元都 ≥3× 机会 → 警觉轴零结果是迁移失败而非信息缺失 |
-| T1.2 位移预算与对齐 | 轴间差异是否由条件位移造成 | `scripts/audit/t1_shift_budget.py` | `probe_cache` | `probe_audit/shift_budget/` | 中心化/CORAL 后警觉轴 ≥2× 机会且 ≥ 任务轴对齐后的一半 → 位移遮蔽；所有对齐下 <1.5× 机会 → 信息缺失 |
-| T1.3 单元对矩阵 | 轴效应是否只是“两侧各混两种条件”的假象 | `scripts/audit/t1_cell_matrix.py` | `probe_cache` | `probe_audit/cell_matrix/` | 单轴任务 ≫ 单轴状态仍成立 |
-| T1.4 探针能力扫描 | 警觉轴接近机会是否因为探针能力不足 | `scripts/audit/t1_capacity_ladder.py` | `probe_cache` | `probe_audit/capacity/` | 任一口径抬到 ≥2× 机会 → 限定为“线性、录像级、2-shot 口径” |
-| T1.5 同一分类器 × 特征族 | 模式是否 ADF 特有 | `scripts/run_loso.py`、`scripts/dump_probe_features.py`、`scripts/audit/t1_feature_family.py` | `feature_tables`、`probe_cache_family` | `probe_audit/feature_family/main_table.csv` | 人脸两轴都高且只有 ADF 在警觉轴接近机会 → ADF 特有；各族同向 → 普遍现象 |
-| T1.5c 无训练参照 | 模式是否在输入几何里就已存在 | `scripts/audit/t1_raw_feature_probe.py`、`scripts/audit/t1_random_encoder_probe.py` | `feature_tables` | `probe_audit/raw_feature_probe/`、`random_encoder/` | 原始统计量或未训练编码器已呈轴间差异 → 模式来自输入 |
-| T1.5d 分支归因 | 身份信息在 ADFNet 哪个分支 | `scripts/audit/t1_branch_attribution.py` | `probe_cache` | `probe_audit/branch/` | fusion / temp / dist / dist_stats 对比 |
-| T1.6 统计口径 | 轴间差是否受试者级显著、是否由退化预测器造成 | `scripts/audit/t1_stats.py` | `probe_cache` | `probe_audit/stats/` | 受试者级 Wilcoxon + 随机化检验 + Holm |
-| T1.7 混杂审计 | 状态/身份能否只靠非行为量预测 | `scripts/audit/t1_nuisance_audit.py` | jsonl | `probe_audit/nuisance/` | 仅非行为量 LOSO 窗口 AUC ≥0.9 → 基准被混杂；任务轴身份残留若可由非行为量解码 → 伪影 |
-| T1.8 简单基线 | 简单分类器是否已接近主模型 | `scripts/audit/t1_threshold_baseline.py`、`scripts/baseline_logreg.py` | `feature_tables` | `probe_audit/threshold/`、`outputs/baselines/` | 基线接近 → 不做方法/SOTA 主张 |
-| T2.1 监督轴互换 | 身份残留是否跟随监督轴 | `scripts/audit/t2_supervision_swap.py` | `probe_cache_swap`、`probe_cache` | `probe_audit/supervision_swap/` | swap 镜像（任务轴≈机会、警觉轴≫机会）→ 命题升级为“身份残留跟随监督轴” |
-| T2.2 模型变体 | 轴间差异是否依赖模型结构/分布族/自校准 | `scripts/audit/t2_model_variants.py` | `probe_cache_variants` | `probe_audit/model_variants/` | 各变体同向 → 结论稳定 |
-| T2.3 记忆化对照 | 泄漏是否被训练记忆抬高 | `scripts/audit/t2_memorization.py` | `probe_cache_mem` | `probe_audit/memorization/` | trained/touched ≫ untouched → 以未见过被试为准 |
-| T2.4 载体分析 | 身份信息在静态水平还是动态变化 | `scripts/audit/t2_carrier_analysis.py` | `feature_tables` | `probe_audit/carrier/` | 静态主导 → 校准/几何伪影；动态主导 → 个体策略 |
-| T3.1 合成验证 | 协议能否恢复注入残留并区分机制 | `scripts/audit/t3_synthetic.py` | `probe_cache`（取位移比） | `synth_audit/` | 检出限、假阳性率、masking / capacity 反例 |
-| T3.2 聚合指标对比 | MMD 与身份探针何时背离 | `scripts/audit/t3_mmd_vs_probe.py` | 合成数据 | `synth_audit/mmd_vs_probe/` | 仅作引言动机 |
-| T4.1 跨任务迁移 | 跨任务状态识别性能基准 | `scripts/audit/t4_cross_task_transfer.py`（模型由 `tier4_consequence.sh` 现场训练） | `cross_task_models/{easy,hard}_seed<S>` | `probe_audit/cross_task/` | within / cross 迁移差 |
-| T4.2 泄漏-迁移关系 | 审计是否有预测价值 | `scripts/audit/t4_leakage_vs_transfer.py` | `probe_cache`、跨任务结果、少被试/短窗口结果 | `probe_audit/leakage_vs_transfer/` | 泄漏与迁移的相关 |
-| T4.3 按轴缓解 | 去掉身份子空间是否降泄漏且保状态精度 | `scripts/audit/t4_mitigation.py` | `probe_cache` | `probe_audit/mitigation/` | 任务轴身份准确率降幅 ≥50%，状态不降 |
-
-统一口径：闭集身份探针、外层留一被试（探针只用训练侧 19 名被试，机会 1/19）；录像级为主、窗口级为辅；四种混合协议 `alert→sleepy`、`sleepy→alert`、`easy→hard`、`hard→easy`，另加同录像前后半作为上界。T1.5 特征族对比使用 3 个种子，主模型使用 5 个种子。
-
----
-
-## 4. 代码结构与数据流
-
-```
-jsonl / MDFG npy / blink 事件 CSV
-        │  scripts/build_feature_tables.py
-        ▼
-outputs/feature_tables/{adf,gaze,face,ear,blink}/*.npz + index.json
-        │  scripts/run_loso.py（主模型 / 特征族 / 变体 / 监督轴互换 / 记忆化 / 少被试 / 短窗口）
-        ▼
-outputs/<run>/loso_XX_<task>/{best.pt, final_metrics.csv} + loso_metrics_<task>.csv
-        │  scripts/dump_probe_features.py（冻结编码器，前向 80 条录像）
-        ▼
-outputs/probe_cache*/[model_tag/]seed<S>/loso_<XX>.npz
-        │  scripts/audit/t*.py（只读缓存，CPU）
-        ▼
-outputs/probe_audit/<实验>/runs.csv, predictions.csv, per_identity.csv, *summary*.csv, report.md
+# 或一次跑完：
+bash shell/run_all.sh
 ```
 
-### 4.1 目录
+- 运行前自检：`python -c "import torch, numpy, pandas, scipy, sklearn"`。
+- 远程多卡：编辑 [`shell/config.sh`](shell/config.sh) 的 `GPU_IDS=(0 1)`（或 `(0 2)` 等）；
+  Python CLI 按 `BENCH_GPU_IDS` 为每个 job 分配 GPU 并行。**不要在运行脚本里传 `--device`**。
+- 本地 CPU smoke（无 `mamba_ssm`）：把 `GPU_IDS=(cpu)`、`ADFNET_ENCODER="transformer"`、
+  `MAX_FOLDS=1`、`MAX_EPOCHS=1`、`PATIENCE=1`，并用独立 `OUTPUT_ROOT=outputs_smoke`；
+  详细样例见 [`shell/README.md`](shell/README.md) §5。**smoke 结果不是论文结果**。
+- 换 Python：`PYTHON=/path/to/python bash shell/run_main.sh`（或改 `shell/config.sh` 的 `PYTHON`）。
+
+## 配置入口
+
+只改 [`shell/config.sh`](shell/config.sh)（唯一配置入口；`run_*.sh` 是固定流水线，不接受命令行参数）：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `GPU_IDS` | `(0 1)` | 多卡并行；`(0 2)` 指定卡；`(cpu)` 或 `()` 串行 CPU |
+| `SEEDS` / `SUPPLE_SEEDS` | `(25 152 8565)` | 决定 inner-val 2 人与训练随机性；外层测试被试固定 |
+| `FAMILIES` | 8 族 | `gaze_target_deviation gaze_target_deviation_adf eye_position eye_motion gaze_angular ear mar face_landmarks` |
+| `MODELS` / `PROBE_MODELS` / `SUPPLE_MODELS` | `(adfnet adfnet_t)` | 完整 ADFNet 只在参考族上训练；`adfnet_t` 覆盖 8 族 |
+| `TASK_MODES` | `(all easy hard)` | 三种状态训练模式：all 用四类录像；easy/hard 只用对应任务的 alert+sleepy 两类 |
+| `ADFNET_ENCODER` | `"mamba"` | 远程默认；本地无 `mamba_ssm` 时改 `"transformer"`（或 `"lstm"`） |
+| `ADFNET_FULL_FAMILIES` | `(gaze_target_deviation_adf)` | 完整 ADFNet 的输入族 |
+| `MAX_EPOCHS` / `PATIENCE` / `BATCH_SIZE` / `LEARNING_RATE` / `WEIGHT_DECAY` / `GRAD_CLIP` | 200 / 50 / 64 / 0.001 / 0.0005 / 5.0 | 所有深度模型统一 |
+| `INNER_VAL` / `MONITOR` / `WINDOW_SIZE` / `STRIDE` | 2 / `val_auc` / 256 / 128 | 嵌套 LOSO / 早停 / 窗口 |
+| `EYE_OFFSET` / `MAX_FOLDS` / `FORCE` / `DEVICE` | `"auto"` / 0 / 0 / `"auto"` | eye 对齐 / fold 限制 / 强制重算 / 设备 |
+| `EXTERNAL_MAIN_DIRS` | `../Fatigue-Contrast-exp/outputs/main` | 外部合并（见下） |
+| `SYNTH_*` | 见文件 | 合成验证 |
+
+数据根自动探测：`$PROJECT_ROOT/../Data/...` → 旧服务器 `/bigdisk/shenxy/4080_2/Dataset/l2cs_tf_preprocess/...`
+→ `/bigdisk/shenxy/4080_2/2027ICML/Data/...`；`JSONL_ROOT` / `EYE_ROOT` / `OUTPUT_ROOT` 可用环境变量覆盖。
+目录不存在时外部合并自动忽略（Python 写 warning）；数据目录缺失时由 `features` 报清晰错误。
+所有配置通过 `BENCH_*` 环境变量传给 `bench/`（`bench/config.py` 是唯一读取处）。
+
+## 目录结构
 
 ```
 ADFNet/
-├── configs/default.yaml          # 训练配置（数据路径、模型、训练、消融开关）
+├── bench/                    # 统一实验套件（本项目独立一份）
+│   ├── config.py             # 读取 BENCH_*；项目/模型/特征族默认值
+│   ├── features.py           # 8 个特征族提取、eye 对齐、缓存与校验
+│   ├── models.py             # adfnet / adfnet_t 统一适配器（64 维表示）
+│   ├── training.py           # 嵌套 LOSO、状态训练、早停、评估、checkpoint
+│   ├── probes.py             # 16 个身份探针协议
+│   ├── supple.py             # 同录像对照 + 合成验证
+│   ├── aggregate.py          # 汇总表、显著性、外部合并、run_manifest
+│   ├── stats.py              # Wilcoxon / Holm / 配对单位
+│   ├── data.py, cli.py       # 数据/窗口与 CLI
+├── src/models/adfnet.py      # ADFNet 网络（Gamma 分支 + 时序编码器 + 64 维表示）
 ├── shell/
-│   ├── config.sh                 # 统一配置：随机种子、路径、GPU、等待时间
-│   ├── _lib.sh                   # run_stage / run_bg / wait_all 等公共函数
-│   ├── tier0_prepare.sh          # 特征表 + 校验 + 主模型训练 + 缓存
-│   ├── tier1_audit.sh            # T1.1–T1.8 + 特征族训练/缓存/审计
-│   ├── tier2_generalization.sh   # T2.1–T2.4
-│   ├── tier3_synthetic.sh        # T3.1–T3.2
-│   ├── tier4_consequence.sh      # T4.1–T4.3
-│   └── run_all_tiers.sh          # 顺序运行多个 tier
-├── scripts/
-│   ├── build_feature_tables.py   # 五个特征族建表
-│   ├── validate_feature_tables.py# 帧轴 / 窗口数 / 通道一致性校验
-│   ├── run_loso.py               # LOSO 训练（特征族、标签互换、嵌套选轮、少被试、窗口覆盖）
-│   ├── dump_probe_features.py    # 窗口级特征缓存
-│   ├── baseline_logreg.py        # T1.8 逻辑回归基线
-│   ├── identity_probe.py         # 旧版录像级身份探针（保留，不在新流程中使用）
-│   ├── train.py / evaluate.py / run_group_kfold.py  # 通用训练/评估工具（不在新流程中使用）
-│   ├── audit/                    # 每个实验一个脚本（t1_*.py, t2_*.py, t3_*.py, t4_*.py, _common.py）
-│   └── 其它旧脚本                # 早期消融/MMD/统计/可视化脚本，保留但不在新流程中使用
-├── src/
-│   ├── audit/                    # 模型无关审计包（protocols/probes/alignment/stats/cache/synthetic/pipeline/report）
-│   ├── data/                     # dataset、feature_dataset、feature_families、factory、split、io、features
-│   ├── models/                   # ADFNet、DistributionBranch、Mamba/LSTM/Transformer、VigilanceHead
-│   ├── training/                 # trainer、losses、metrics、probe、seed
-│   └── utils/                    # config、logging、optimizer/scheduler
-├── docs/ANALYSIS.md              # 结果记录与主张讨论（新结果产出后填写）
-└── tests/                        # 单元测试
+│   ├── config.sh             # ★ 唯一配置入口
+│   ├── run_main.sh           # 主实验
+│   ├── run_supple.sh         # 补充实验
+│   ├── run_all.sh            # main + supple
+│   └── README.md             # 脚本/GPU/数据路径/输出说明
+├── docs/BENCHMARK.md         # 完整实验协议、指标、输出与统计口径
+├── tests/                    # 单元测试（pytest）
+├── outputs/                  # 运行后生成（main/、Supple/、cache/、logs/）
+├── scripts/, configs/        # 旧实验代码与配置（历史参考，不在新主流程中）
+└── requirements.txt
 ```
 
-关键实现：
+`scripts/`、`configs/` 等旧目录不会被新流程读取；新流程的模型源只涉及 `src/models/adfnet.py` 与
+`bench/models.py`。
 
-- `src/audit/protocols.py`：条件单元、四种混合协议、12 个单元对、同录像前后半；
-- `src/audit/probes.py`：录像级 / 窗口级、线性 / SVM / MLP / GBDT、k-shot、C / PCA 扫描；
-- `src/audit/alignment.py`：位移预算、条件中心化、CORAL、LDA 残差化、身份子空间主角度；
-- `src/audit/stats.py`：精确 Wilcoxon、rank-biserial、Hodges–Lehmann、Holm、随机化检验；
-- `src/audit/synthetic.py`：合成数据生成（共享/轴特异身份码、条件位移）与协议评估；
-- `src/audit/cache.py`：读取窗口级特征缓存；
-- `src/data/feature_families/`：`adf`、`gaze`、`face`（jsonl），`ear`（MDFG npy），`blink`（事件 CSV）。
+## 输出
 
-### 4.2 特征缓存内容
-
-`outputs/probe_cache*/[model_tag/]seed<S>/loso_<XX>.npz` 每个折一个，`N` 为 80 条录像的窗口数：
-
-- 元数据：`recording_id`、`subject_id`、`task_type`、`label`、`window_idx`、`window_start_frame`；
-- 表征：`fusion[N,192]`、`temp[N,128]`、`dist[N,64]`、`dist_stats[N,2]`、`logit[N]`；
-- 输入统计量：`raw_stats[N,K]`、`raw_stats_names[K]`；
-- `meta_json`：种子、折、模型标签、特征族、训练目标、`heldout_subjects`、窗口参数、每条录像的帧数/窗口数/跳帧数、checkpoint 路径。
-
-审计脚本的通用输出：`runs.csv`（每次探针一行）、`predictions.csv`、`per_identity.csv`、`report.md`（部分脚本另有 `summary.json`）。
-
----
-
-## 5. 运行方式
-
-### 5.1 配置
-
-所有运行参数统一在 `shell/config.sh` 中修改，tier 脚本自动 `source` 它：
-
-- **随机种子**（非连续随机数，固定以保证可复现）：
-  - `MAIN_SEEDS=(25 156 8565 421 565)`：主模型 5 个种子 / Tier 1 身份审计；
-  - `FAMILY_SEEDS=(55 76 562)`：特征族 3 个种子；
-  - `SWAP_SEEDS=(446 235 96)`：监督轴互换 3 个种子；
-  - `VARIANT_SEED=364819`、`MEM_SEED=729405`、`FEW_SEED=506317`、`SHORT_SEED=846209`；
-  - `EASY_SEEDS=(584201 913764 267530)`、`HARD_SEEDS=(718406 352918 841057)`：T4.1 的
-    easy-only / hard-only 状态模型（每个任务 3 个种子，由 `tier4_consequence.sh` 现场训练）；
-  - 种子通过 `run_loso.py --seed` 传入，输出目录按 `seed<S>` 命名，审计脚本用同一组 `--seeds` 读取缓存。
-- 数据与路径：`CONFIG`、`JSONL_ROOT`、`MDFG_DIRS`、`BLINK_EVENTS_DIR`；
-- 输出目录：`TABLES`、`CACHE`、`CACHE_FAM`、`CACHE_SWAP`、`CACHE_VARIANTS`、`CACHE_MEM`、`CROSS_TASK_MODEL_OUT`、`AUDIT`、`SYNTH_OUT` 等；
-- 运行设置：`GPU0`、`GPU1`、`FORCE`、`SLEEP_AFTER_STAGE`。
-
-GPU 指定方式：训练任务通过 `CUDA_VISIBLE_DEVICES=<物理卡号>` 启动，进程内统一使用
-`cuda:0`（即 `configs/default.yaml` 的默认设备），因此所有命令**不传 `--device`**；
-不要在 `CUDA_VISIBLE_DEVICES=1` 时再写 `--device cuda:1`。
-
-### 5.2 命令
-
-在服务器上从 `ADFNet/` 目录执行：
-
-```bash
-nohup bash shell/tier0_prepare.sh        > result_tier0.out &  # 特征表 → 校验 → 主模型 5 种子训练 → 主模型缓存
-nohup bash shell/tier1_audit.sh          > result_tier1.out &  # T1.1–T1.8 + 特征族训练/缓存/审计
-nohup bash shell/tier2_generalization.sh > result_tier2.out &  # T2.1–T2.4
-nohup bash shell/tier3_synthetic.sh      > result_tier3.out &  # T3.1–T3.2
-nohup bash shell/tier4_consequence.sh    > result_tier4.out &  # T4.1–T4.3
-nohup bash shell/run_all_tiers.sh        > result_tier_all.out &  # 全部按顺序运行
-nohup bash shell/run_all_tiers.sh 0 1    > result_tier_all_0_1.out &  # 只跑 Tier 0、Tier 1
-
-
-bash shell/run_all_tiers.sh
-
+运行后在 `outputs/` 下生成（完整结构见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) §9）：
 
 ```
-
-Tier 4 的跨任务迁移（T4.1）会先由 `tier4_consequence.sh` 现场训练 easy-only / hard-only 的
-LOSO 状态模型（`outputs/cross_task_models/{easy,hard}_seed<S>/loso_XX_<task>/best.pt`，共 6 个
-训练，每次约 1 小时，2 张卡约 3 小时），再用 `t4_cross_task_transfer.py` 在同一留出被试的
-两种任务录像上评估 within / cross；不依赖任何既有 checkpoint，也不需要手工设置
-`EASY_RUN_DIR` / `HARD_RUN_DIR`。只重跑已有结果时，已完成的训练会被哨兵跳过。
-
-### 5.3 脚本行为
-
-- 每个阶段用 `nohup python ... > outputs/logs/tier<N>/<阶段>.out 2>&1 &` 启动并等待；
-- 训练阶段每次同时提交 2 个任务（各占一张 GPU），两个都结束后再提交下一对；
-- 每个阶段结束后等待 `SLEEP_AFTER_STAGE` 秒（默认 10）；
-- 断点续跑：已存在的哨兵文件（如 `loso_metrics_all.csv`、`runs.csv`）会跳过对应阶段；`FORCE=1` 忽略哨兵重跑；
-- 任一阶段失败立即停止并打印日志路径；
-- 特征表与校验每次都会运行，保证特征表与代码一致。
-
-依赖：numpy、pandas、scikit-learn；训练与 `dump_probe_features.py` 需要 torch，Mamba 编码器另需 `mamba-ssm`；T4.1 也需 torch。`pytest` 用于测试。
-
-### 5.4 常用参数摘要
-
-`scripts/run_loso.py`：
-- `--feature-family adf|gaze|face|ear|blink`：使用统一特征表；缺省用原生 ADF；
-- `--target state|task`：训练标签是状态还是任务难度（T2.1）；
-- `--inner-val-subjects N`：从训练被试中抽 N 人做内层验证用于选轮，留出被试只评估一次；
-- `--train-subjects-n N --train-subjects-rep R`：少被试训练（T2.3、T4）；
-- `--data-override key=value`：覆盖窗口/步长等（T4 短窗口）；
-- `--ablation ...`：`enable_gamma=false`、`temporal_encoder=transformer`、`reference_distribution=gaussian`、`enable_group_prior=false` 等。
-
-其它脚本的参数、输入输出与判定见各脚本的 `--help` 与上方实验表；`scripts/audit/t1_*.py` 的公共参数为 `--cache`、`--seeds`、`--folds`、`--model-tag`、`--feature`、`--out`。
-
-### 5.5 特征表手动命令
-
-```bash
-python scripts/build_feature_tables.py --family adf   --jsonl-root "$JSONL_ROOT" --out outputs/feature_tables
-python scripts/build_feature_tables.py --family gaze  --jsonl-root "$JSONL_ROOT" --out outputs/feature_tables
-python scripts/build_feature_tables.py --family face  --jsonl-root "$JSONL_ROOT" --out outputs/feature_tables
-python scripts/build_feature_tables.py --family ear   --mdfg-dir "$MDFG_DIRS" --out outputs/feature_tables
-python scripts/build_feature_tables.py --family blink --blink-events-dir "$BLINK_EVENTS_DIR" --out outputs/feature_tables
-python scripts/validate_feature_tables.py --tables outputs/feature_tables --jsonl-root "$JSONL_ROOT" --check-dataset
+outputs/
+  main/
+    run_manifest.json, summary.md
+    state/   loso/..., loso_metrics_{all,easy,hard}.csv, state_summary.csv,
+             feature_comparison*.csv, model_comparison*.csv
+    identity/ loso/..., identity_metrics.csv, identity_protocols.csv, identity_groups.csv,
+             identity_vs_chance.csv, identity_model_comparison*.csv,
+             identity_feature_comparison*.csv
+  Supple/
+    summary.md, run_manifest.json
+    same_recording/ ...    # 同录像对照
+    synthetic/ ...         # 合成验证
+  cache/                  # 特征缓存、checkpoint/history、完成标记（可再生）
+                          # 每个 seed 目录还含 loso_metrics_{all,easy,hard}.csv
+  logs/main/, logs/Supple/ # 阶段日志 + 逐 job 日志
 ```
 
-先建 `adf` 以写出 `_frame_index.npz`，其余族会读取它对齐；`gaze`、`face` 也读 jsonl 帧轴。
+- 主指标：**窗口级 AUROC**（与旧 ADFNet `loso_metrics_all.csv` 一致；`window_*` 为同值别名）；
+  `recording_*` 为录像级辅助指标（4 条 held-out 录像先平均窗口概率，粒粗且易饱和，不用于选轮）。
+  早停/选轮用 inner-val 的**窗口级** `val_auc`；显著性以“每个外层 fold 的多种子平均值”为配对单位
+  （n=20）做 Wilcoxon + Holm。
+- **状态训练任务模式**：`TASK_MODES=(all easy hard)`。每个模型独立训练三个状态模型：`all` 用
+  easy/hard × alert/sleepy 四类录像；`easy` 只用 easy-alert/easy-sleepy；`hard` 只用 hard-alert/hard-sleepy。
+  评估时 `all` 模型在 4 条 held-out 录像上，`easy` 模型在 2 条 easy held-out 上，`hard` 模型在
+  2 条 hard held-out 上（各训各评）；每行 `train_task_mode` 与 `eval_task` 对应。
+- `history.csv` 每个 epoch 训练结束即写入：含 train/val 的 loss、窗口级 AUC/Acc/F1/Precision/Recall/
+  Balanced Acc/混淆矩阵、录像级辅助指标，以及选轮与早停状态列；每个 seed 目录
+  `cache/checkpoints/state/{model}/{family}/seed{seed}/` 下还有 `loso_metrics_{all,easy,hard}.csv`
+  可直接查看，分别对应 all/easy/hard 三个独立训练模型；`all` 的 fold 目录在 seed 根目录，
+  easy/hard 的 fold 目录在 `seed{seed}/easy/`、`seed{seed}/hard/`。文件最后两行固定为
+  `fold=mean` 与 `fold=std`；身份探针只对 all-task 编码器运行，16 协议在 `main/identity/` 输出。
+- **统计展示**：`state_summary.csv`、`identity_groups.csv`、`identity_protocols.csv` 等含 95% CI；
+  `state_vs_chance.csv`、`identity_vs_chance.csv`、`identity_protocol_vs_chance.csv` 给出一侧
+  Wilcoxon vs chance、rank-biserial 效应量与 bootstrap CI；两两比较显著性表含 p_raw/p_holm、
+  均值差 CI、效应量及其 CI。`main/summary.md` 会集中展示这些结果。
+- 身份探针：冻结编码器，对 19 名训练侧被试的录像 64 维平均表示做 19 类逻辑回归；
+  4 个池化协议（38/38）+ 12 个单元对协议（19/19），chance = 1/19。
+- 补充实验：同录像前后半段对照（同录像上界）；合成验证（identity 注入强度扫描与零注入假阳性）。
 
----
+## 远程环境
 
-## 6. 输出与检查
+- 依赖：Python（建议 3.10+）、**PyTorch**、`numpy`、`pandas`、`scipy`、`scikit-learn`；
+  主流程**不依赖 PyYAML / tqdm / timm / torchvision**（`bench/` 不读 YAML、不用 tqdm）。
+- ADFNet 默认 `ADFNET_ENCODER="mamba"`：远程需安装 `mamba-ssm`（及对应 CUDA/PyTorch，按官方说明安装）。
+  本地无 `mamba_ssm` 时设 `ADFNET_ENCODER="transformer"`（或 `"lstm"`）跑 CPU smoke。
+- 远程建议 `tmux` / `screen` / `nohup` 运行；日志在 `outputs/logs/`。多卡用 `GPU_IDS`，不要传 `--device`。
+- 本地（Windows）模型/数据测试用项目 `.testenv` 的 Python + `pytest`；shell 面向 Linux/远程 bash 4+。
 
-| 阶段 | 产物 |
-|---|---|
-| 特征表 | `outputs/feature_tables/<族>/*.npz`、`index.json`、`_frame_index.npz`、`validation_report.json` |
-| 主模型 | `outputs/main_nested/seed<S>/loso_XX_all/{best.pt,history.csv,final_metrics.csv}`、`loso_metrics_all.csv`、`hparams.json` |
-| 特征族 | `outputs/family/<族>_mamba_seed<S>/...` |
-| 其它训练 | `outputs/swap_task/`、`outputs/variants/`、`outputs/mem/`、`outputs/few/`、`outputs/short/` |
-| 缓存 | `outputs/probe_cache*/...`（每个模型/折一个 npz） |
-| 审计 | `outputs/probe_audit/<实验>/`（`runs.csv`、`predictions.csv`、`per_identity.csv`、汇总 CSV、`report.md`、部分 `summary.json`） |
-| 合成验证 | `outputs/synth_audit/` |
-| 日志 | `outputs/logs/tier<N>/<阶段>.out` |
+## 实验结果查看顺序
 
-检查建议：
+1. `outputs/main/summary.md`（先看概览与 warnings）。
+2. 状态模型对比（按 train_task_mode=all/easy/hard）：`outputs/main/state/model_comparison.csv`
+   → `model_comparison_significance.csv`；单模型/家族 vs chance 看 `state_vs_chance.csv`。
+3. 特征族对比：`outputs/main/state/feature_comparison.csv` → `feature_comparison_significance.csv`。
+4. 身份探针：
+   - 模型对比：`outputs/main/identity/identity_model_comparison.csv` → 显著性表；
+   - 特征对比：`outputs/main/identity/identity_feature_comparison.csv` → 显著性表；
+   - 明细：`identity_protocols.csv`、`identity_groups.csv`、`identity_vs_chance.csv`、
+     `identity_protocol_vs_chance.csv`、`loso/.../identity_metrics.csv`。
+5. 补充实验：`outputs/Supple/summary.md`；
+   `same_recording/same_recording_summary.csv` + `same_recording_vs_chance.csv`；
+   `synthetic/synthetic_summary.csv` + `synthetic_zero_fp.csv`。
+6. 需要核对口径时看 `docs/BENCHMARK.md` 与 `outputs/main/run_manifest.json`
+   （时间、外部合并行数、warnings、ref_family）。
 
-- 特征表：`validate_feature_tables.py` 输出 `OK` 且 `failures` 为空；`blink` 的通道数一致；
-- 主模型：`loso_metrics_all.csv` 的 `selection` 列应为 `nested`（嵌套选轮）；
-- 审计：各实验 `report.md` 中 `chance` 为 1/19，退化预测器比例（`degenerate_rate`）应接近 0；
-- 统计：T1.6 的 `protocol_tests.csv`、`summary.json` 给出受试者级与随机化 p 值。
+## 与 Fatigue-Contrast-exp 项目的关系
 
----
+- 两个项目是同一实验套件的两个独立实现：**共享**相同的数据、8 特征族、嵌套 LOSO、16 身份探针协议、
+  训练超参、统计口径；各自维护一份等价的 `bench/` 与 shell，不跨项目 import 代码。
+- **分工**：
+  - 本项目（ADFNet）提供：完整 `adfnet`、时序主干 `adfnet_t`、ADFNet 的特征/身份/补充实验；
+  - [`Fatigue-Contrast-exp`](../Fatigue-Contrast-exp/README.md) 提供：5 个深度对比模型
+    （`transformer`、`lstm`、`timesnet`、`stafnet`、`resnet1d`）与 2 个传统基线（`logreg`、`svm`）。
+- **外部合并**：本项目 `aggregate` 默认读取 `../Fatigue-Contrast-exp/outputs/main` 下的
+  `state/loso_metrics_all.csv` 与 `identity/identity_metrics.csv`，与本地结果去重合并（本地行优先；
+  目录不存在时自动忽略并写 warning）。合并后的**全部行**用于 `feature_comparison*` 与
+  `identity_feature_comparison*`；`model_comparison*` / `identity_model_comparison*` 再按模型列表与
+  参考族 `gaze_target_deviation_adf` 限定。
+- **推荐顺序**：先跑 ADFNet，再跑 Fatigue-Contrast-exp；FC 的 `aggregate` 会自动得到完整
+  **8 个状态模型**与 **6 个深度身份模型**的对比表。ADFNet 侧若也要完整表，在 FC 完成后重跑
+  `aggregate` 即可（无需重训）：
 
-## 7. 测试
+  ```bash
+  cd ADFNet
+  source shell/config.sh
+  "$PYTHON" -m bench.cli aggregate
+  ```
 
-```bash
-pytest tests/test_identity_probe.py tests/test_probe_audit.py tests/test_feature_tables.py tests/test_synthetic.py -q
-```
-
-- 与审计和特征表相关的测试只需要 numpy / pandas / scikit-learn；
-- `tests/test_dataset.py`、`test_model_forward.py`、`tests/test_ablation.py` 等需要 torch；Mamba 相关部分在无 CUDA 环境自动跳过。
-
----
-
-## 8. 旧版脚本说明
-
-为保留历史实现，以下脚本仍在仓库中，但**新流程不使用**，也不依赖它们的输出：
-
-- `scripts/identity_probe.py`、`src/training/probe.py`：最早期的录像级身份探针实现；新流程改用 `dump_probe_features.py` + `scripts/audit/`；
-- `scripts/audit/t0_regression.py`：旧版回归对照（对比旧探针产物），新流程不需要；
-- 早期消融/MMD/统计/可视化脚本（`run_ablation.py`、`*_MMD.py`、`significance_test*.py`、`compute_ci.py`、`check_session_confound.py`、`visualize_*.py` 等）保留作历史参考，不作为当前实验证据。
-
-新流程从 `shell/tier0_prepare.sh` 开始，按全新随机种子与全新输出目录生成所有结果；**不使用**旧的 42–46 输出或旧 identity_probe 结果。
-
----
-
-## 9. 结果分析与主张
-
-结果记录模板、实验判据与主张表述讨论见 [`docs/ANALYSIS.md`](docs/ANALYSIS.md)。该文件在新结果产出后按当前实验顺序填写；当前版本不引用任何旧结果。
+- `adfnet_t` 只用于特征对比与特征身份探针，不进入模型对比表；`logreg`/`svm` 只做状态识别，
+  不进入任何身份表。细节见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md) §11。

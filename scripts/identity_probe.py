@@ -91,7 +91,6 @@ from training.seed import set_seed  # noqa: E402
 from training.trainer import (  # noqa: E402
     attach_checkpoint_distribution,
     load_checkpoint_model,
-    self_calibration_fraction,
     train_fold,
 )
 from utils.config import load_config  # noqa: E402
@@ -113,9 +112,6 @@ def dataset_kwargs(cfg: dict) -> dict:
     kwargs = dict(cfg["data"])
     kwargs.pop("root", None)
     kwargs.pop("task_mode", None)
-    fraction = self_calibration_fraction(cfg)
-    if fraction is not None:
-        kwargs["self_calibration_fraction"] = fraction
     return kwargs
 
 

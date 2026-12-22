@@ -105,7 +105,7 @@ def build_matrix(dataset: ADFWindowDataset, feature_set: str):
 
 def make_model(C: float) -> LogisticRegression:
     return LogisticRegression(
-        C=C, penalty="l2", solver="lbfgs", max_iter=2000, class_weight="balanced",
+        C=C, solver="lbfgs", max_iter=2000, class_weight="balanced",
     )
 
 

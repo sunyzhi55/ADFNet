@@ -54,11 +54,6 @@ def build_dataset(
         kwargs = {key: value for key, value in data_cfg.items() if key not in _FACTORY_KEYS}
         kwargs["task_mode"] = mode
         kwargs["target"] = target
-        from training.trainer import self_calibration_fraction
-
-        fraction = self_calibration_fraction(cfg)
-        if fraction is not None:
-            kwargs["self_calibration_fraction"] = fraction
         return ADFWindowDataset(sequences=list(sequences), **kwargs)
 
     from data.feature_dataset import FeatureWindowDataset
